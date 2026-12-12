@@ -1,96 +1,73 @@
 <script setup lang="ts">
-import { computed, onMounted } from 'vue';
-import { RouterLink } from 'vue-router';
-import { PhBroadcast, PhChartLineUp, PhClock, PhPulse, PhWarningCircle } from '@phosphor-icons/vue';
+import { onActivated, onDeactivated, watch } from 'vue';
+import { ArrowRight, ChevronRight, History, ChartNoAxesCombined } from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';
+import { useCopy } from '@/composables/useCopy';
 import { useRunsStore } from '@/stores/runs';
 import { useRuntimeStore } from '@/stores/runtime';
-import AppEmpty from '@/components/feedback/AppEmpty.vue';
+import { useProfilesStore } from '@/stores/profiles';
+import { runProtocols } from '@/components/run/metrics';
+import ScenarioBuilder from './ScenarioBuilder.vue';
 
 const runs = useRunsStore();
 const runtime = useRuntimeStore();
-const { t } = useI18n();
+const profiles = useProfilesStore();
+const { t, locale } = useI18n();
+const { tr } = useCopy();
 
-onMounted(() => runs.load(12));
-
-const totalRuns = computed(() => runs.list.length);
-const activeRuns = computed(() => (runtime.activeRunId ? 1 : 0));
-const recentErrors = computed(() => runs.list.reduce((sum, run) => sum + (run.status === 'failed' ? 1 : 0), 0));
-const latest = computed(() => runs.list.slice(0, 8));
+let first = true;
+let visible = false;
+onActivated(() => {
+  visible = true;
+  void runs.load(5);
+  if (!first) void profiles.load().catch(() => {});
+  first = false;
+});
+onDeactivated(() => { visible = false; });
+watch(() => runtime.activeRunId, () => { if (visible) void runs.load(5); });
 </script>
 
 <template>
   <section class="page-stack">
-    <div class="page-title">
-      <div>
-        <h1>{{ t('dashboard.title') }}</h1>
-        <p>{{ t('dashboard.subtitle') }}</p>
+    <ScenarioBuilder quick />
+    <section class="panel recent">
+      <div class="panel-heading">
+        <h2><History :size="20" />{{ tr('最近运行', 'Recent runs') }}</h2>
+        <RouterLink class="text-action" to="/runs">{{ t('common.view') }}<ArrowRight :size="15" /></RouterLink>
       </div>
-      <RouterLink class="primary-action" to="/runs">
-        <PhChartLineUp :size="16" weight="duotone" />
-        {{ t('dashboard.viewRuns') }}
-      </RouterLink>
-    </div>
-
-    <div class="kpi-strip">
-      <article class="kpi-card">
-        <PhPulse :size="20" weight="duotone" />
-        <span>{{ t('dashboard.kpi.active') }}</span>
-        <strong>{{ activeRuns }}</strong>
-      </article>
-      <article class="kpi-card">
-        <PhClock :size="20" weight="duotone" />
-        <span>{{ t('dashboard.kpi.recent') }}</span>
-        <strong>{{ totalRuns }}</strong>
-      </article>
-      <article class="kpi-card">
-        <PhWarningCircle :size="20" weight="duotone" />
-        <span>{{ t('dashboard.kpi.failed') }}</span>
-        <strong>{{ recentErrors }}</strong>
-      </article>
-      <article class="kpi-card">
-        <PhBroadcast :size="20" weight="duotone" />
-        <span>{{ t('dashboard.kpi.status') }}</span>
-        <strong>{{ t(`status.${runtime.status}`) }}</strong>
-      </article>
-    </div>
-
-    <div class="dashboard-grid">
-      <section class="panel">
-        <div class="panel-head">
-          <h2>{{ t('dashboard.activeRuns') }}</h2>
-        </div>
-        <div v-if="runtime.activeRunId" class="active-run-row">
-          <span class="status-chip" :data-status="runtime.status">{{ t(`status.${runtime.status}`) }}</span>
-          <RouterLink :to="`/runs/${runtime.activeRunId}`">{{ runtime.activeRunId }}</RouterLink>
-        </div>
-        <AppEmpty v-else :title="t('dashboard.noActive')" compact />
-      </section>
-
-      <section class="panel">
-        <div class="panel-head">
-          <h2>{{ t('dashboard.regressions') }}</h2>
-        </div>
-        <AppEmpty :title="t('dashboard.noRegressions')" compact />
-      </section>
-    </div>
-
-    <section class="panel">
-      <div class="panel-head">
-        <h2>{{ t('dashboard.recentRuns') }}</h2>
-      </div>
-      <div class="run-table">
-        <div class="run-table-head run-row-dashboard" aria-hidden="true">
-          <span>{{ t('dashboard.table.scenario') }}</span>
-          <span>{{ t('dashboard.table.status') }}</span>
-          <span>{{ t('dashboard.table.startedAt') }}</span>
-        </div>
-        <RouterLink v-for="run in latest" :key="run.id" class="run-row run-row-dashboard" :to="`/runs/${run.id}`">
-          <span>{{ run.name }}</span>
+      <div v-if="runs.list.length">
+        <div class="record labels"><span>{{ t('runs.table.name') }}</span><span>{{ t('fields.protocol') }}</span><span>{{ t('runs.table.status') }}</span><span>{{ tr('耗时', 'Duration') }}</span><span>{{ t('runs.table.startedAt') }}</span></div>
+        <RouterLink v-for="run in runs.list.slice(0,5)" :key="run.id" class="record" :to="'/runs/' + run.id">
+          <strong>{{ run.name }}</strong>
+          <span>{{ runProtocols(run).join(' / ') }}</span>
           <span class="status-chip" :data-status="run.status">{{ t(`status.${run.status}`) }}</span>
-          <span>{{ new Date(run.started_at).toLocaleString() }}</span>
+          <span>{{ run.stopped_at ? ((Date.parse(run.stopped_at) - Date.parse(run.started_at)) / 1000).toFixed(1) + ' s' : '—' }}</span>
+          <time>{{ new Date(run.started_at).toLocaleString(locale, { hour12: false }) }}</time>
+          <ChevronRight :size="15" />
         </RouterLink>
+      </div>
+      <div v-else class="empty">
+        <ChartNoAxesCombined :size="25" />
+        {{ runs.error || (runs.loading ? t('common.loading') : tr('暂无运行记录，完成首次压测后可在这里查看结果', 'Your recent results will appear here after your first test.')) }}
       </div>
     </section>
   </section>
 </template>
+
+<style scoped>
+.recent { padding: 20px 25px 8px; }
+.recent .panel-heading { margin-bottom: 13px; }
+.empty { display: flex; justify-content: center; align-items: center; min-height: 90px; gap: 12px; color: var(--fg-soft); font-size: 13px; }
+.empty svg { color: var(--accent-primary); }
+.record { display: grid; gap: 16px; align-items: center; min-height: 52px; grid-template-columns: 2fr 1fr .85fr .9fr 1.25fr 16px; padding-inline: 14px; border-bottom: 1px solid var(--line-default); font-size: 13px; color: var(--fg-muted); }
+.record strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 550; color: var(--fg-default); }
+.record:last-child { border: 0; }
+.record .status-chip { justify-self: start; }
+.record:hover, .labels { background: var(--bg-inset); }
+.labels { font-size: 12px; min-height: 36px; border: 0; }
+@media(max-width:860px) {
+  .recent { padding: 16px; }
+  .record { grid-template-columns: minmax(0,1fr) auto auto; padding: 6px 0; }
+  .record > :is(time, :nth-child(2), :nth-child(4)), .labels { display: none; }
+}
+</style>

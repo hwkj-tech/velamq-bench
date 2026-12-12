@@ -2,6 +2,7 @@
 import { onMounted, ref } from 'vue';
 import { RefreshCw } from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';
+import { useCopy } from '@/composables/useCopy';
 import { apiGet } from '@/api/client';
 import AppEmpty from '@/components/feedback/AppEmpty.vue';
 import AppError from '@/components/feedback/AppError.vue';
@@ -9,11 +10,12 @@ import AppLoading from '@/components/feedback/AppLoading.vue';
 
 interface NetworkInterface {
   name: string;
-  addr?: string;
-  ip?: string;
-  is_loopback?: boolean;
+  addresses: string[];
+  bind_supported: boolean;
+  loopback: boolean;
 }
 
+const { tr } = useCopy();
 const interfaces = ref<NetworkInterface[]>([]);
 const { t } = useI18n();
 const loading = ref(false);
@@ -69,10 +71,10 @@ function saveMode() {
 
     <section class="panel">
       <div class="profile-table">
-        <div v-for="nic in interfaces" :key="`${nic.name}-${nic.addr ?? nic.ip ?? ''}`" class="profile-row">
+        <div v-for="nic in interfaces" :key="nic.name" class="profile-row">
           <strong>{{ nic.name }}</strong>
-          <span>{{ nic.addr ?? nic.ip ?? t('common.unknown') }}</span>
-          <span class="status-chip" :data-status="nic.is_loopback ? 'failed' : 'ok'">{{ nic.is_loopback ? t('settings.network.loopback') : t('settings.network.usable') }}</span>
+          <span>{{ nic.addresses.join(', ') || t('common.unknown') }}</span>
+          <span class="status-chip" :data-status="nic.loopback || !nic.bind_supported ? 'idle' : 'ok'">{{ nic.loopback ? t('settings.network.loopback') : nic.bind_supported ? t('settings.network.usable') : tr('系统路由', 'OS routing') }}</span>
         </div>
         <AppLoading v-if="loading && interfaces.length === 0" :label="t('settings.network.loading')" compact />
         <AppEmpty v-else-if="interfaces.length === 0" :title="t('settings.network.empty')" compact />

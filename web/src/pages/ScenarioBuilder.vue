@@ -1,790 +1,266 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
-import { ChevronLeft, ChevronRight, Play, Plus, Save, Trash2, TestTube2 } from 'lucide-vue-next';
+import { ArrowLeft, Bookmark, Play, Plus, RotateCcw, Save, Trash2, X } from 'lucide-vue-next';
 import { api } from '@/api/client';
+import type { Scenario, ScenarioStage, Workload } from '@/api/types';
 import { useProfilesStore } from '@/stores/profiles';
+import { useRuntimeStore } from '@/stores/runtime';
+import { useCopy } from '@/composables/useCopy';
+import { useToast } from '@/composables/useToast';
 import AppError from '@/components/feedback/AppError.vue';
-import type { BenchConfig, BenchTemplate, BrokerProfile, BrokerProtocol, LoadShape, PayloadProfile, Scenario, ScenarioStage, Workload, WorkloadKind } from '@/api/types';
+import AppLoading from '@/components/feedback/AppLoading.vue';
+import RequestEditor from '@/components/bench/RequestEditor.vue';
+import LoadEditor from '@/components/bench/LoadEditor.vue';
+import { protocol } from '@/components/run/metrics';
+import { edit, newWorkload, prepare, stageJobs, targetName, useMqttTemplate, type Entry, type Protocol } from '@/components/bench/draft';
+import '@/theme/bench.css';
 
-const props = defineProps<{ id?: string }>();
-const route = useRoute();
-const router = useRouter();
-const { t } = useI18n();
+interface Slot { current: Entry; cache: Partial<Record<Protocol, Entry>> }
+interface Stage { mode: 'parallel' | 'sequential'; slots: Slot[] }
+const props = defineProps<{ id?: string; quick?: boolean }>();
+const { t, te } = useI18n();
+const { tr } = useCopy();
+const toast = useToast();
 const profiles = useProfilesStore();
-const step = ref(1);
+const runtime = useRuntimeStore();
+const router = useRouter();
+const route = useRoute();
 const busy = ref(false);
 const error = ref('');
-const connectionState = ref<'idle' | 'testing' | 'ok' | 'failed'>('idle');
-const connectionMessage = ref('');
-const brokerMode = ref<'saved' | 'adhoc'>('saved');
-const adhocBroker = reactive<{ host: string; port: number; name: string; protocol: BrokerProtocol; websocket_path: string | null }>({
-  host: '127.0.0.1',
-  port: 1883,
-  name: t('settings.brokers.local'),
-  protocol: 'mqtt',
-  websocket_path: null,
-});
-const stageStrategy = ref<'parallel' | 'sequential'>('parallel');
-const sourceTemplateName = ref('');
-const pendingPayloadProfile = ref<Partial<PayloadProfile> | null>(null);
-const templateStartMode = ref<'blank' | 'template'>('blank');
-const templates = ref<BenchTemplate[]>([]);
-const selectedTemplateId = ref('');
+const form = ref<HTMLFormElement>();
+const dialog = ref<HTMLDialogElement>();
+const loading = ref(!props.quick);
+const ready = ref(Boolean(props.quick));
+const slot = (current = edit()): Slot => ({ current, cache: {} });
+const stage = (): Stage => ({ mode: 'parallel', slots: [slot()] });
+const stages = ref<Stage[]>([stage()]);
+const saved = ref<Scenario>();
+const name = ref('');
+const description = ref('');
+const active = computed(() => stages.value[0]!.slots[0]!.current);
 
-const form = reactive<Scenario>({
-  id: '',
-  name: t('scenarios.newName'),
-  description: '',
-  tags: [],
-  stages: [{ parallel: { workloads: [newWorkload()] } }],
-  baseline_run_id: null,
-  created_at: new Date().toISOString(),
-  updated_at: new Date().toISOString(),
-});
+function select(item: Slot, family: Protocol) {
+  const before = item.current;
+  const key = protocol(before.job.kind);
+  if (key === family) return;
+  item.cache[key] = before;
+  const next = item.cache[family] ?? edit(newWorkload(family === 'MQTT' ? 'pub' : family === 'HTTP' ? 'http' : 'websocket'));
+  next.job.name = before.job.name;
+  item.current = next;
+  error.value = '';
+}
 
-const workloads = computed(() => stageWorkloads(form.stages[0]));
-const firstWorkload = computed(() => workloads.value[0] ?? null);
-const selectedTemplate = computed(() => templates.value.find((template) => template.id === selectedTemplateId.value) ?? null);
-const brokerProfileId = computed({
-  get: () => workloads.value[0]?.broker_profile_id ?? '',
-  set: (value: string) => workloads.value.forEach((workload) => (workload.broker_profile_id = value)),
-});
-const durationMs = computed({
-  get: () => firstWorkload.value?.load.total_duration_ms ?? 0,
-  set: (value: number) => workloads.value.forEach((workload) => (workload.load.total_duration_ms = value)),
-});
-const sampleIntervalMs = computed({
-  get: () => firstWorkload.value?.sample_interval_ms ?? 1000,
-  set: (value: number) => workloads.value.forEach((workload) => (workload.sample_interval_ms = value)),
-});
-const networkBindMode = computed({
-  get: () => firstWorkload.value?.network_bind_mode ?? 'system',
-  set: (value: string) => workloads.value.forEach((workload) => (workload.network_bind_mode = value)),
-});
-const bindInterfacesText = computed({
-  get: () => firstWorkload.value?.bind_interfaces.join(', ') ?? '',
-  set: (value: string) => {
-    const interfaces = value
-      .split(',')
-      .map((item) => item.trim())
-      .filter(Boolean);
-    workloads.value.forEach((workload) => (workload.bind_interfaces = interfaces));
-  },
-});
-const canPrev = computed(() => step.value > 1);
-const canNext = computed(() => step.value < 3);
-const draftKey = computed(() => {
-  const templateId = typeof route.query.template === 'string' ? route.query.template : '';
-  return `velamq:scenario-builder:${props.id ?? (templateId || 'new')}`;
-});
-const protocolOptions: BrokerProtocol[] = ['mqtt', 'mqtts', 'ws', 'wss'];
+function reset() {
+  stages.value = [stage()];
+  name.value = description.value = error.value = '';
+}
 
 onMounted(async () => {
-  await Promise.allSettled([profiles.load(), loadTemplates()]);
-  if (props.id && route.path !== '/scenarios/new') {
-    Object.assign(form, await api.scenario(props.id));
-    stageStrategy.value = form.stages[0] && 'parallel' in form.stages[0] ? 'parallel' : 'sequential';
-    if (route.path.endsWith('/run')) {
-      await runSavedScenario();
-      return;
+  try {
+    await profiles.load();
+    if (props.id) {
+      const result = await api.scenario(props.id);
+      saved.value = result;
+      name.value = result.name;
+      description.value = result.description;
+      stages.value = result.stages.map(s => ({
+        mode: 'parallel' in s ? 'parallel' : 'sequential',
+        slots: stageJobs(s).length ? stageJobs(s).map(job => slot(edit(job))) : [slot()],
+      }));
+      if (!stages.value.length) stages.value = [stage()];
+      if (route.path.endsWith('/run')) await launch(result.id);
+    } else if (!props.quick && route.query.template) {
+      const template = (await api.templates()).find(item => item.id === route.query.template);
+      if (!template) throw new Error(t('templates.notFound'));
+      const prefix = 'templates.defaults.' + template.id;
+      name.value = te(prefix + '.name') ? t(prefix + '.name') : template.name;
+      description.value = te(prefix + '.description') ? t(prefix + '.description') : template.description;
+      stages.value = [{ mode: 'parallel', slots: [slot(useMqttTemplate(template.config))] }];
+    } else if (!props.quick && route.query.preset) {
+      const preset = route.query.preset;
+      const job = newWorkload(preset === 'ws' ? 'websocket' : 'http');
+      if (preset === 'post' && job.request) {
+        job.request.method = 'POST';
+        job.request.body = '{\n  "message": "hello"\n}';
+        job.request.headers['Content-Type'] = 'application/json';
+        job.load.message_shape = { shape: 'flat', rate: 50 };
+      }
+      name.value = preset === 'ws' ? 'WebSocket Echo' : preset === 'post' ? 'HTTP POST · JSON' : 'HTTP GET';
+      stages.value = [{ mode: 'parallel', slots: [slot(edit(job))] }];
     }
-  } else if (typeof route.query.template === 'string' && route.query.template) {
-    templateStartMode.value = 'template';
-    selectedTemplateId.value = route.query.template;
-    await applyTemplateDraft(route.query.template);
-  } else {
-    hydrateDraft();
+    ready.value = true;
+  } catch (err) {
+    error.value = String(err);
+    if (saved.value) ready.value = true;
+  } finally {
+    loading.value = false;
   }
-  if (brokerMode.value === 'saved' && !brokerProfileId.value && profiles.brokers[0]) {
-    brokerProfileId.value = profiles.brokers[0].id;
-  }
-  window.addEventListener('keydown', saveDraftShortcut);
 });
 
-onBeforeUnmount(() => window.removeEventListener('keydown', saveDraftShortcut));
-
-async function loadTemplates() {
-  try {
-    templates.value = await api.templates();
-    if (!selectedTemplateId.value && templates.value[0]) {
-      selectedTemplateId.value = templates.value[0].id;
+function validate(entry: Entry) {
+  const { job, headers } = entry;
+  if (job.request) {
+    const launch = job.load.connect_shape;
+    if (launch.shape === 'flat' && !(launch.rate > 0)) throw new Error(tr('请在高级设置中填写有效的客户端启动速率', 'Set a positive client launch rate in Advanced'));
+    const url = new URL(job.request.url);
+    if (job.kind === 'http' ? !['http:', 'https:'].includes(url.protocol) : !['ws:', 'wss:'].includes(url.protocol)) {
+      throw new Error(tr('请求地址与所选协议不匹配', 'URL scheme does not match the selected protocol'));
     }
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
+    if (url.username || url.password || url.hash) {
+      throw new Error(tr('地址中不能包含身份凭据或片段标识符', 'Remove URL credentials and fragments'));
+    }
+    const seen = new Set<string>();
+    for (const row of headers) {
+      if (!row.enabled || (!row.key && !row.value)) continue;
+      const key = row.key.trim().toLowerCase();
+      if (!key || seen.has(key)) throw new Error(tr('请填写不重复的请求头键名', 'Use a unique name for each header'));
+      seen.add(key);
+    }
+  }
+  if (job.kind === 'pub' && job.payload_profile_id && profiles.payloads.find(p => p.id === job.payload_profile_id)?.kind.kind === 'csv_replay') {
+    throw new Error(tr('请选择固定字节、JSON 或计数器载荷', 'Select a fixed, JSON or counter payload'));
+  }
+  if (!Number.isInteger(job.sample_interval_ms) || job.sample_interval_ms < 1 || job.sample_interval_ms > 60000) {
+    throw new Error(tr('采样间隔应为 1 至 60000 毫秒', 'Sample interval must be 1–60000 ms'));
   }
 }
 
-function stageWorkloads(stage: ScenarioStage | undefined): Workload[] {
-  if (!stage) return [];
-  return 'parallel' in stage ? stage.parallel.workloads : stage.sequential.workloads;
+function openSave() {
+  if (!form.value?.reportValidity()) return;
+  name.value = targetName(active.value).slice(0, 120);
+  description.value = error.value = '';
+  dialog.value?.showModal();
 }
 
-function newWorkload(kind: WorkloadKind = 'pub'): Workload {
-  return {
-    id: crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`,
-    name: t('builder.workloadName', { kind }),
-    kind,
-    broker_profile_id: '',
-    payload_profile_id: null,
-    clients: 100,
-    start_number: 1,
-    client_id_template: 'velamq-{mode}-{i}',
-    topics: { topic_template: 'velamq/bench/{i}', partitions: 1, group_strategy: 'client_id' },
-    qos: 'qos0',
-    retain: false,
-    load: {
-      connect_shape: { shape: 'flat', rate: 100 },
-      message_shape: { shape: 'flat', rate: 1 },
-      total_duration_ms: 60000,
-    },
-    network_bind_mode: 'system',
-    bind_interfaces: [],
-    sample_interval_ms: 1000,
-  };
+async function launch(id: string) {
+  const response = await api.runScenario(id);
+  runtime.attach(response.run_id);
+  await router.push('/runs/' + response.run_id);
 }
 
-function blankScenario(): Scenario {
-  const now = new Date().toISOString();
-  return {
-    id: '',
-    name: t('scenarios.newName'),
-    description: '',
-    tags: [],
-    stages: [{ parallel: { workloads: [newWorkload()] } }],
-    baseline_run_id: null,
-    created_at: now,
-    updated_at: now,
-  };
-}
-
-function useBlankStart() {
-  templateStartMode.value = 'blank';
-  sourceTemplateName.value = '';
-  pendingPayloadProfile.value = null;
-  brokerMode.value = 'saved';
-  Object.assign(form, blankScenario());
-  if (profiles.brokers[0]) {
-    brokerProfileId.value = profiles.brokers[0].id;
-  }
-}
-
-async function applySelectedTemplate() {
-  if (!selectedTemplateId.value) return;
-  templateStartMode.value = 'template';
-  await applyTemplateDraft(selectedTemplateId.value);
-}
-
-function addWorkload() {
-  const workload = newWorkload('pub');
-  workload.broker_profile_id = brokerProfileId.value;
-  workloads.value.push(workload);
-}
-
-function removeWorkload(id: string) {
-  const index = workloads.value.findIndex((workload) => workload.id === id);
-  if (index >= 0 && workloads.value.length > 1) workloads.value.splice(index, 1);
-}
-
-function applyStageStrategy() {
-  const current = [...workloads.value];
-  form.stages = stageStrategy.value === 'parallel' ? [{ parallel: { workloads: current } }] : [{ sequential: { workloads: current } }];
-}
-
-async function ensureBroker() {
-  if (brokerMode.value === 'saved') return;
-  const broker = await api.createBroker({
-    id: '',
-    name: adhocBroker.name,
-    protocol: adhocBroker.protocol,
-    host: adhocBroker.host,
-    port: adhocBroker.port,
-    websocket_path: adhocBroker.websocket_path,
-    keepalive_secs: 30,
-    clean_session: true,
-  } as Partial<BrokerProfile>);
-  brokerProfileId.value = broker.id;
-  await profiles.load();
-  brokerMode.value = 'saved';
-}
-
-async function ensureTemplatePayload() {
-  if (!pendingPayloadProfile.value) return;
-  const targetWorkloads = workloads.value.filter((workload) => workload.kind === 'pub' && !workload.payload_profile_id);
-  if (targetWorkloads.length === 0) {
-    pendingPayloadProfile.value = null;
-    return;
-  }
-  const payload = await api.createPayload(pendingPayloadProfile.value);
-  targetWorkloads.forEach((workload) => (workload.payload_profile_id = payload.id));
-  await profiles.load();
-  pendingPayloadProfile.value = null;
-}
-
-async function testConnection() {
-  connectionState.value = 'testing';
-  connectionMessage.value = '';
-  try {
-    await ensureBroker();
-    const response = await api.testBroker(brokerProfileId.value);
-    connectionState.value = response.ok ? 'ok' : 'failed';
-    connectionMessage.value = response.ok
-      ? `Connected to ${response.host}:${response.port} in ${response.elapsed_ms}ms`
-      : (response.error ?? `Could not connect to ${response.host}:${response.port}`);
-  } catch (err) {
-    connectionState.value = 'failed';
-    connectionMessage.value = err instanceof Error ? err.message : String(err);
-  }
-}
-
-async function saveScenario() {
+async function submit(mode: 'save' | 'once' | 'both') {
+  if (!ready.value || busy.value || !form.value?.reportValidity()) return;
+  if (mode !== 'once' && !name.value.trim()) return;
   busy.value = true;
   error.value = '';
   try {
-    await ensureBroker();
-    await ensureTemplatePayload();
-    applyStageStrategy();
-    const saved = form.id ? await api.updateScenario(form) : await api.createScenario(form);
-    localStorage.removeItem(draftKey.value);
-    Object.assign(form, saved);
-    await router.push(`/scenarios/${saved.id}`);
+    for (const group of stages.value) {
+      for (const item of group.slots) validate(item.current);
+    }
+    const plan: ScenarioStage[] = [];
+    for (const group of stages.value) {
+      const workloads: Workload[] = [];
+      for (const item of group.slots) workloads.push(await prepare(item.current));
+      plan.push(group.mode === 'parallel' ? { parallel: { workloads } } : { sequential: { workloads } });
+    }
+    const now = new Date().toISOString();
+    const scenario: Scenario = {
+      id: saved.value?.id || '',
+      name: props.quick && mode === 'once' ? targetName(active.value) : name.value || targetName(active.value),
+      description: props.quick && mode === 'once' ? '' : description.value,
+      tags: saved.value?.tags ?? (props.quick && mode === 'once' ? ['quick'] : []),
+      stages: plan,
+      baseline_run_id: saved.value?.baseline_run_id ?? null,
+      created_at: saved.value?.created_at || now,
+      updated_at: now,
+    };
+    if (mode === 'once') {
+      const response = await api.startAdHoc(scenario);
+      runtime.attach(response.run_id);
+      await router.push('/runs/' + response.run_id);
+      return;
+    }
+    const result = scenario.id ? await api.updateScenario(scenario) : await api.createScenario(scenario);
+    if (!props.quick) saved.value = result;
+    dialog.value?.close();
+    toast.success(tr('场景已保存', 'Scenario saved'));
+    if (mode === 'both') await launch(result.id);
+    else await router.push('/scenarios/' + result.id);
   } catch (err) {
     error.value = err instanceof Error ? err.message : String(err);
+    if (!dialog.value?.open) toast.error(error.value);
   } finally {
     busy.value = false;
   }
-}
-
-async function saveAndRun() {
-  busy.value = true;
-  error.value = '';
-  try {
-    await ensureBroker();
-    await ensureTemplatePayload();
-    applyStageStrategy();
-    const saved = form.id ? await api.updateScenario(form) : await api.createScenario(form);
-    localStorage.removeItem(draftKey.value);
-    const response = await api.runScenario(saved.id);
-    await router.push(`/runs/${response.run_id}`);
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function runOnce() {
-  busy.value = true;
-  error.value = '';
-  try {
-    await ensureBroker();
-    await ensureTemplatePayload();
-    applyStageStrategy();
-    const response = await api.startAdHoc(form);
-    localStorage.removeItem(draftKey.value);
-    await router.push(`/runs/${response.run_id}`);
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function runSavedScenario() {
-  busy.value = true;
-  error.value = '';
-  try {
-    const response = await api.runScenario(props.id ?? form.id);
-    await router.push(`/runs/${response.run_id}`);
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    busy.value = false;
-  }
-}
-
-function previewPoints(shape: LoadShape) {
-  const values = Array.from({ length: 24 }, (_, index) => instantRate(shape, index * 1000));
-  const max = Math.max(...values, 1);
-  return values.map((value, index) => `${(index / 23) * 100},${36 - (value / max) * 32}`).join(' ');
-}
-
-function instantRate(shape: LoadShape, elapsedMs: number): number {
-  if (shape.shape === 'flat') return shape.rate;
-  if (shape.shape === 'ramp') return elapsedMs >= shape.duration_ms ? shape.to : shape.from + (shape.to - shape.from) * (elapsedMs / shape.duration_ms);
-  if (shape.shape === 'soak') return elapsedMs <= shape.duration_ms ? shape.rate : 0;
-  if (shape.shape === 'spike') return elapsedMs % shape.period_ms < shape.peak_duration_ms ? shape.peak : shape.baseline;
-  let cursor = 0;
-  for (const stage of shape.stages) {
-    cursor += stage.duration_ms;
-    if (elapsedMs < cursor) return stage.rate;
-  }
-  return shape.stages.at(-1)?.rate ?? 0;
-}
-
-function onShapeChange(event: Event, workload: Workload, target: 'connect_shape' | 'message_shape') {
-  const shape = (event.target as HTMLSelectElement).value as LoadShape['shape'];
-  setShape(workload, target, shape);
-}
-
-function setShape(workload: Workload, target: 'connect_shape' | 'message_shape', shape: LoadShape['shape']) {
-  const current = workload.load[target];
-  if (current.shape === shape) return;
-  workload.load[target] =
-    shape === 'flat'
-      ? { shape: 'flat', rate: 1 }
-      : shape === 'ramp'
-        ? { shape: 'ramp', from: 1, to: 100, duration_ms: 60000 }
-        : shape === 'step'
-          ? { shape: 'step', stages: [{ rate: 20, duration_ms: 30000 }, { rate: 100, duration_ms: 30000 }] }
-          : shape === 'soak'
-            ? { shape: 'soak', rate: 50, duration_ms: 300000 }
-            : { shape: 'spike', baseline: 20, peak: 200, peak_duration_ms: 5000, period_ms: 60000 };
-}
-
-function appendStep(shape: LoadShape) {
-  if (shape.shape === 'step') {
-    shape.stages.push({ rate: shape.stages.at(-1)?.rate ?? 50, duration_ms: 30000 });
-  }
-}
-
-function removeStep(shape: LoadShape, index: number) {
-  if (shape.shape === 'step' && shape.stages.length > 1) {
-    shape.stages.splice(index, 1);
-  }
-}
-
-function saveDraftShortcut(event: KeyboardEvent) {
-  if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 's') return;
-  event.preventDefault();
-  localStorage.setItem(draftKey.value, JSON.stringify(form));
-}
-
-function hydrateDraft() {
-  const draft = localStorage.getItem(draftKey.value);
-  if (!draft) return;
-  try {
-    Object.assign(form, JSON.parse(draft) as Scenario);
-  } catch {
-    localStorage.removeItem(draftKey.value);
-  }
-}
-
-async function applyTemplateDraft(templateId: string) {
-  if (templates.value.length === 0) {
-    await loadTemplates();
-  }
-  const template = templates.value.find((item) => item.id === templateId);
-  if (!template) {
-    error.value = t('templates.notFound');
-    hydrateDraft();
-    return;
-  }
-  selectedTemplateId.value = template.id;
-  templateStartMode.value = 'template';
-  const now = new Date().toISOString();
-  sourceTemplateName.value = displayTemplateName(template);
-  brokerMode.value = 'adhoc';
-  adhocBroker.name = `${displayTemplateName(template)} ${t('templates.brokerSuffix')}`;
-  adhocBroker.host = template.config.host;
-  adhocBroker.port = template.config.port;
-  adhocBroker.protocol = template.config.protocol ?? 'mqtt';
-  adhocBroker.websocket_path = template.config.websocket_path ?? (isWebSocket(adhocBroker.protocol) ? '/mqtt' : null);
-  pendingPayloadProfile.value = template.config.mode === 'pub' ? toPendingPayload(template) : null;
-  Object.assign(form, {
-    id: '',
-    name: displayTemplateName(template),
-    description: displayTemplateDescription(template),
-    tags: [...template.tags],
-    baseline_run_id: null,
-    created_at: now,
-    updated_at: now,
-    stages: [{ parallel: { workloads: [workloadFromTemplate(template.config)] } }],
-  } satisfies Scenario);
-  stageStrategy.value = 'parallel';
-}
-
-function workloadFromTemplate(config: BenchConfig): Workload {
-  return {
-    id: crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`,
-    name: t('templates.workloadName', { mode: t(`builder.modes.${config.mode}`) }),
-    kind: config.mode,
-    broker_profile_id: '',
-    payload_profile_id: null,
-    clients: config.clients,
-    start_number: config.start_number,
-    client_id_template: config.client_id_template,
-    topics: {
-      topic_template: config.topic,
-      partitions: 1,
-      group_strategy: 'client_id',
-    },
-    qos: config.qos,
-    retain: config.retain,
-    load: {
-      connect_shape: { shape: 'flat', rate: config.connect_rate },
-      message_shape: { shape: 'flat', rate: intervalToRate(config.message_interval_ms) },
-      total_duration_ms: config.duration_secs * 1000,
-    },
-    network_bind_mode: config.network_bind_mode,
-    bind_interfaces: [...config.bind_interfaces],
-    sample_interval_ms: config.sample_interval_ms,
-  };
-}
-
-function toPendingPayload(template: BenchTemplate): Partial<PayloadProfile> {
-  return {
-    name: `${displayTemplateName(template)} ${t('templates.payloadSuffix')}`,
-    kind: {
-      kind: 'fixed_bytes',
-      size: template.config.payload_size,
-      with_timestamp: template.config.payload_timestamp,
-    },
-  };
-}
-
-function defaultPort(protocol: BrokerProtocol) {
-  return { mqtt: 1883, mqtts: 8883, ws: 8083, wss: 8084 }[protocol];
-}
-
-function isWebSocket(protocol?: BrokerProtocol) {
-  return protocol === 'ws' || protocol === 'wss';
-}
-
-function applyAdhocProtocol(protocol: BrokerProtocol) {
-  adhocBroker.protocol = protocol;
-  adhocBroker.port = defaultPort(protocol);
-  adhocBroker.websocket_path = isWebSocket(protocol) ? (adhocBroker.websocket_path || '/mqtt') : null;
-}
-
-function intervalToRate(intervalMs: number) {
-  return intervalMs > 0 ? 1000 / intervalMs : 1;
-}
-
-function displayTemplateName(template: BenchTemplate) {
-  const key = `templates.defaults.${template.id}.name`;
-  const value = t(key);
-  return value === key ? template.name : value;
-}
-
-function displayTemplateDescription(template: BenchTemplate) {
-  const key = `templates.defaults.${template.id}.description`;
-  const value = t(key);
-  return value === key ? template.description : value;
 }
 </script>
 
 <template>
-  <section class="page-stack builder-page">
-    <div class="page-title">
-      <div>
-        <h1>{{ t('builder.title') }}</h1>
-        <p>{{ t('builder.subtitle') }}</p>
+  <form ref="form" class="page-stack" @submit.prevent>
+    <div class="page-title bench-heading">
+      <h1 v-if="quick">{{ t('quick.title') }}</h1>
+      <h1 v-else class="scenario-title">
+        <RouterLink class="bare" :title="t('scenarios.title')" to="/scenarios"><ArrowLeft :size="21" /></RouterLink>
+        {{ saved ? tr('编辑场景', 'Edit scenario') : t('scenarios.new') }}
+      </h1>
+      <div class="page-title-actions">
+        <template v-if="quick">
+          <button type="button" class="text-action" :disabled="busy" @click="reset"><RotateCcw :size="15" />{{ tr('重置', 'Reset') }}</button>
+          <button type="button" class="secondary-action" :disabled="busy" @click="openSave"><Bookmark :size="16" />{{ tr('保存为场景', 'Save scenario') }}</button>
+        </template>
+        <template v-else>
+          <button type="button" class="secondary-action" :disabled="busy || !ready" @click="submit('save')"><Save :size="15" />{{ t('common.save') }}</button>
+          <button type="button" class="secondary-action" :disabled="busy || !ready || !!runtime.activeRunId" @click="submit('once')">{{ t('builder.runOnce') }}</button>
+        </template>
+        <RouterLink v-if="runtime.activeRunId" class="primary-action" :to="'/runs/' + runtime.activeRunId"><Play :size="15" />{{ tr('查看运行', 'View run') }}</RouterLink>
+        <button v-else type="button" class="primary-action" :disabled="busy || !ready" @click="submit(quick ? 'once' : 'both')">
+          <Play :size="15" fill="currentColor" />{{ busy ? t('quick.starting') : quick ? tr('开始压测', 'Start test') : t('builder.saveAndRun') }}
+        </button>
       </div>
     </div>
-
-    <div v-if="sourceTemplateName" class="builder-source-banner">
-      {{ t('builder.fromTemplate', { name: sourceTemplateName }) }}
-    </div>
-
-    <section v-if="!props.id" class="panel builder-start-panel">
-      <div class="panel-head">
-        <h2>{{ t('builder.startFrom') }}</h2>
-      </div>
-      <div class="segmented">
-        <button :class="{ active: templateStartMode === 'blank' }" type="button" @click="useBlankStart">
-          {{ t('builder.blankScenario') }}
-        </button>
-        <button :class="{ active: templateStartMode === 'template' }" type="button" @click="templateStartMode = 'template'">
-          {{ t('builder.fromTemplateOption') }}
-        </button>
-      </div>
-      <div v-if="templateStartMode === 'template'" class="builder-template-picker">
-        <label>
-          <span>{{ t('builder.template') }}</span>
-          <select v-model="selectedTemplateId" class="control">
-            <option v-for="template in templates" :key="template.id" :value="template.id">
-              {{ displayTemplateName(template) }}
-            </option>
-          </select>
-        </label>
-        <button class="primary-action fit" type="button" :disabled="!selectedTemplateId" @click="applySelectedTemplate">
-          {{ t('builder.applyTemplate') }}
-        </button>
-        <p v-if="selectedTemplate" class="template-picker-note">
-          {{ displayTemplateDescription(selectedTemplate) || t('templates.noDescription') }}
-        </p>
-      </div>
-    </section>
-
-    <nav class="builder-stepper" :aria-label="t('builder.stepsLabel')">
-      <button :aria-current="step === 1 ? 'step' : undefined" type="button" @click="step = 1">1 {{ t('builder.steps.broker') }}</button>
-      <button :aria-current="step === 2 ? 'step' : undefined" type="button" @click="step = 2">2 {{ t('builder.steps.workloads') }}</button>
-      <button :aria-current="step === 3 ? 'step' : undefined" type="button" @click="step = 3">3 {{ t('builder.steps.profile') }}</button>
-    </nav>
-
-    <section class="panel builder-panel">
-      <div v-if="step === 1" class="builder-section">
-        <label>
-          <span>{{ t('fields.name') }}</span>
-          <input v-model="form.name" class="control" />
-        </label>
-        <label>
-          <span>{{ t('fields.description') }}</span>
-          <input v-model="form.description" class="control" />
-        </label>
-        <div class="segmented">
-          <button :class="{ active: brokerMode === 'saved' }" type="button" @click="brokerMode = 'saved'">{{ t('builder.savedBroker') }}</button>
-          <button :class="{ active: brokerMode === 'adhoc' }" type="button" @click="brokerMode = 'adhoc'">{{ t('builder.oneOffBroker') }}</button>
-        </div>
-        <div v-if="brokerMode === 'saved'" class="builder-section nested">
-          <label>
-            <span>{{ t('builder.brokerProfile') }}</span>
-            <select v-model="brokerProfileId" class="control">
-              <option v-for="broker in profiles.brokers" :key="broker.id" :value="broker.id">
-                {{ broker.name }} · {{ broker.host }}:{{ broker.port }}
-              </option>
-            </select>
-          </label>
-          <button class="secondary-action fit" type="button" :disabled="connectionState === 'testing' || !brokerProfileId" @click="testConnection">
-            <TestTube2 :size="15" />
-            {{ t('builder.testConnection') }}
-          </button>
-          <span v-if="connectionMessage" class="status-chip fit" :data-status="connectionState">{{ connectionMessage }}</span>
-        </div>
-        <div v-else class="sheet-grid">
-          <label>
-            <span>{{ t('fields.name') }}</span>
-            <input v-model="adhocBroker.name" class="control" />
-          </label>
-          <label>
-            <span>{{ t('fields.protocol') }}</span>
-            <select class="control" :value="adhocBroker.protocol" @change="applyAdhocProtocol(($event.target as HTMLSelectElement).value as BrokerProtocol)">
-              <option v-for="protocol in protocolOptions" :key="protocol" :value="protocol">{{ t(`protocol.${protocol}`) }}</option>
-            </select>
-          </label>
-          <label>
-            <span>{{ t('fields.host') }}</span>
-            <input v-model="adhocBroker.host" class="control" />
-          </label>
-          <label>
-            <span>{{ t('fields.port') }}</span>
-            <input v-model.number="adhocBroker.port" class="control" type="number" min="1" />
-          </label>
-          <label v-if="isWebSocket(adhocBroker.protocol)">
-            <span>{{ t('fields.websocketPath') }}</span>
-            <input v-model="adhocBroker.websocket_path" class="control" placeholder="/mqtt" />
-          </label>
-        </div>
-      </div>
-
-      <div v-if="step === 2" class="builder-section">
-        <div v-for="workload in workloads" :key="workload.id" class="workload-card">
-          <div class="workload-head">
-            <input v-model="workload.name" class="control" />
-            <button class="icon-button" type="button" :aria-label="t('a11y.removeWorkload')" :disabled="workloads.length === 1" @click="removeWorkload(workload.id)">
-              <Trash2 :size="16" />
-            </button>
-          </div>
-          <div class="sheet-grid">
-            <label>
-              <span>{{ t('fields.mode') }}</span>
-              <select v-model="workload.kind" class="control">
-                <option value="pub">{{ t('builder.modes.pub') }}</option>
-                <option value="sub">{{ t('builder.modes.sub') }}</option>
-                <option value="conn">{{ t('builder.modes.conn') }}</option>
-              </select>
-            </label>
-            <label>
-              <span>{{ t('fields.clients') }}</span>
-              <input v-model.number="workload.clients" class="control" type="number" min="1" />
-            </label>
-            <label>
-              <span>{{ t('fields.topic') }}</span>
-              <input v-model="workload.topics.topic_template" class="control" />
-            </label>
-            <label>
-              <span>QoS</span>
-              <select v-model="workload.qos" class="control">
-                <option value="qos0">0</option>
-                <option value="qos1">1</option>
-                <option value="qos2">2</option>
-              </select>
-            </label>
-            <label>
-              <span>{{ t('fields.payload') }}</span>
-              <select v-model="workload.payload_profile_id" class="control">
-                <option :value="null">{{ t('common.none') }}</option>
-                <option v-for="payload in profiles.payloads" :key="payload.id" :value="payload.id">{{ payload.name }}</option>
-              </select>
-            </label>
-            <label>
-              <span>{{ t('fields.clientId') }}</span>
-              <input v-model="workload.client_id_template" class="control" />
-            </label>
-            <label>
-              <span>{{ t('fields.partitions') }}</span>
-              <input v-model.number="workload.topics.partitions" class="control" type="number" min="1" />
-            </label>
-            <label>
-              <span>{{ t('fields.distribution') }}</span>
-              <select v-model="workload.topics.group_strategy" class="control">
-                <option value="client_id">{{ t('builder.distribution.client_id') }}</option>
-                <option value="round_robin">{{ t('builder.distribution.round_robin') }}</option>
-                <option value="random">{{ t('builder.distribution.random') }}</option>
-              </select>
-            </label>
-          </div>
-          <div class="load-editors">
-            <div class="load-editor">
-              <strong>{{ t('builder.connectProfile') }}</strong>
-              <select class="control" :value="workload.load.connect_shape.shape" @change="onShapeChange($event, workload, 'connect_shape')">
-                <option value="flat">{{ t('loadShape.flat') }}</option>
-                <option value="ramp">{{ t('loadShape.ramp') }}</option>
-                <option value="step">{{ t('loadShape.step') }}</option>
-                <option value="soak">{{ t('loadShape.soak') }}</option>
-                <option value="spike">{{ t('loadShape.spike') }}</option>
-              </select>
-              <svg class="load-preview" viewBox="0 0 100 40" preserveAspectRatio="none">
-                <polyline :points="previewPoints(workload.load.connect_shape)" />
-              </svg>
-              <div class="shape-fields">
-                <template v-if="workload.load.connect_shape.shape === 'flat'">
-                  <label><span>{{ t('fields.ratePerSec') }}</span><input v-model.number="workload.load.connect_shape.rate" class="control" type="number" min="0" /></label>
-                </template>
-                <template v-else-if="workload.load.connect_shape.shape === 'ramp'">
-                  <label><span>{{ t('fields.from') }}</span><input v-model.number="workload.load.connect_shape.from" class="control" type="number" min="0" /></label>
-                  <label><span>{{ t('fields.to') }}</span><input v-model.number="workload.load.connect_shape.to" class="control" type="number" min="0" /></label>
-                  <label><span>{{ t('fields.durationMs') }}</span><input v-model.number="workload.load.connect_shape.duration_ms" class="control" type="number" min="1" /></label>
-                </template>
-                <template v-else-if="workload.load.connect_shape.shape === 'step'">
-                  <div v-for="(stage, index) in workload.load.connect_shape.stages" :key="index" class="step-row">
-                    <input v-model.number="stage.rate" class="control" type="number" min="0" />
-                    <input v-model.number="stage.duration_ms" class="control" type="number" min="1" />
-                    <button class="icon-button" type="button" :aria-label="t('a11y.removeStep')" :disabled="workload.load.connect_shape.stages.length === 1" @click="removeStep(workload.load.connect_shape, index)">
-                      <Trash2 :size="14" />
-                    </button>
-                  </div>
-                  <button class="secondary-action fit" type="button" @click="appendStep(workload.load.connect_shape)">{{ t('builder.addStep') }}</button>
-                </template>
-                <template v-else-if="workload.load.connect_shape.shape === 'soak'">
-                  <label><span>{{ t('fields.ratePerSec') }}</span><input v-model.number="workload.load.connect_shape.rate" class="control" type="number" min="0" /></label>
-                  <label><span>{{ t('fields.durationMs') }}</span><input v-model.number="workload.load.connect_shape.duration_ms" class="control" type="number" min="1" /></label>
-                </template>
-                <template v-else>
-                  <label><span>{{ t('fields.baseline') }}</span><input v-model.number="workload.load.connect_shape.baseline" class="control" type="number" min="0" /></label>
-                  <label><span>{{ t('fields.peak') }}</span><input v-model.number="workload.load.connect_shape.peak" class="control" type="number" min="0" /></label>
-                  <label><span>{{ t('fields.peakMs') }}</span><input v-model.number="workload.load.connect_shape.peak_duration_ms" class="control" type="number" min="1" /></label>
-                  <label><span>{{ t('fields.periodMs') }}</span><input v-model.number="workload.load.connect_shape.period_ms" class="control" type="number" min="1" /></label>
-                </template>
-              </div>
-            </div>
-            <div class="load-editor">
-              <strong>{{ t('builder.messageProfile') }}</strong>
-              <select class="control" :value="workload.load.message_shape.shape" @change="onShapeChange($event, workload, 'message_shape')">
-                <option value="flat">{{ t('loadShape.flat') }}</option>
-                <option value="ramp">{{ t('loadShape.ramp') }}</option>
-                <option value="step">{{ t('loadShape.step') }}</option>
-                <option value="soak">{{ t('loadShape.soak') }}</option>
-                <option value="spike">{{ t('loadShape.spike') }}</option>
-              </select>
-              <svg class="load-preview" viewBox="0 0 100 40" preserveAspectRatio="none">
-                <polyline :points="previewPoints(workload.load.message_shape)" />
-              </svg>
-              <div class="shape-fields">
-                <template v-if="workload.load.message_shape.shape === 'flat'">
-                  <label><span>{{ t('fields.ratePerSec') }}</span><input v-model.number="workload.load.message_shape.rate" class="control" type="number" min="0" /></label>
-                </template>
-                <template v-else-if="workload.load.message_shape.shape === 'ramp'">
-                  <label><span>{{ t('fields.from') }}</span><input v-model.number="workload.load.message_shape.from" class="control" type="number" min="0" /></label>
-                  <label><span>{{ t('fields.to') }}</span><input v-model.number="workload.load.message_shape.to" class="control" type="number" min="0" /></label>
-                  <label><span>{{ t('fields.durationMs') }}</span><input v-model.number="workload.load.message_shape.duration_ms" class="control" type="number" min="1" /></label>
-                </template>
-                <template v-else-if="workload.load.message_shape.shape === 'step'">
-                  <div v-for="(stage, index) in workload.load.message_shape.stages" :key="index" class="step-row">
-                    <input v-model.number="stage.rate" class="control" type="number" min="0" />
-                    <input v-model.number="stage.duration_ms" class="control" type="number" min="1" />
-                    <button class="icon-button" type="button" :aria-label="t('a11y.removeStep')" :disabled="workload.load.message_shape.stages.length === 1" @click="removeStep(workload.load.message_shape, index)">
-                      <Trash2 :size="14" />
-                    </button>
-                  </div>
-                  <button class="secondary-action fit" type="button" @click="appendStep(workload.load.message_shape)">{{ t('builder.addStep') }}</button>
-                </template>
-                <template v-else-if="workload.load.message_shape.shape === 'soak'">
-                  <label><span>{{ t('fields.ratePerSec') }}</span><input v-model.number="workload.load.message_shape.rate" class="control" type="number" min="0" /></label>
-                  <label><span>{{ t('fields.durationMs') }}</span><input v-model.number="workload.load.message_shape.duration_ms" class="control" type="number" min="1" /></label>
-                </template>
-                <template v-else>
-                  <label><span>{{ t('fields.baseline') }}</span><input v-model.number="workload.load.message_shape.baseline" class="control" type="number" min="0" /></label>
-                  <label><span>{{ t('fields.peak') }}</span><input v-model.number="workload.load.message_shape.peak" class="control" type="number" min="0" /></label>
-                  <label><span>{{ t('fields.peakMs') }}</span><input v-model.number="workload.load.message_shape.peak_duration_ms" class="control" type="number" min="1" /></label>
-                  <label><span>{{ t('fields.periodMs') }}</span><input v-model.number="workload.load.message_shape.period_ms" class="control" type="number" min="1" /></label>
-                </template>
-              </div>
-            </div>
-          </div>
-        </div>
-        <button class="secondary-action" type="button" @click="addWorkload">
-          <Plus :size="15" />
-          {{ t('builder.addWorkload') }}
-        </button>
-      </div>
-
-      <div v-if="step === 3 && workloads.length > 0" class="builder-section">
-        <label>
-          <span>{{ t('builder.stageStrategy') }}</span>
-          <select v-model="stageStrategy" class="control">
-            <option value="parallel">{{ t('builder.parallel') }}</option>
-            <option value="sequential">{{ t('builder.sequential') }}</option>
-          </select>
-        </label>
-        <label>
-          <span>{{ t('builder.totalDurationMs') }}</span>
-          <input v-model.number="durationMs" class="control" type="number" min="0" />
-        </label>
-        <label>
-          <span>{{ t('builder.sampleIntervalMs') }}</span>
-          <input v-model.number="sampleIntervalMs" class="control" type="number" min="250" />
-        </label>
-        <label>
-          <span>{{ t('builder.nicBind') }}</span>
-          <select v-model="networkBindMode" class="control">
-            <option value="system">{{ t('bind.system') }}</option>
-            <option value="auto_random">{{ t('bind.autoRandom') }}</option>
-            <option value="auto_round_robin">{{ t('bind.autoRoundRobin') }}</option>
-            <option value="manual_random">{{ t('bind.manualRandom') }}</option>
-            <option value="manual_round_robin">{{ t('bind.manualRoundRobin') }}</option>
-          </select>
-        </label>
-        <label>
-          <span>{{ t('builder.bindInterfaces') }}</span>
-          <input v-model="bindInterfacesText" class="control" :placeholder="t('builder.bindInterfacesPlaceholder')" />
-        </label>
-      </div>
-    </section>
-
     <AppError :message="error" />
-    <footer class="builder-footer">
-      <button class="secondary-action" type="button" :disabled="!canPrev" @click="step--">
-        <ChevronLeft :size="15" />
-        {{ t('common.previous') }}
-      </button>
-      <button v-if="canNext" class="primary-action" type="button" @click="step++">
-        {{ t('common.next') }}
-        <ChevronRight :size="15" />
-      </button>
-      <template v-else>
-        <button class="secondary-action" type="button" :disabled="busy" @click="saveScenario">
-          <Save :size="15" />
-          {{ t('common.save') }}
-        </button>
-        <button v-if="!sourceTemplateName" class="primary-action" type="button" :disabled="busy" @click="saveAndRun">
-          <Play :size="15" />
-          {{ t('builder.saveAndRun') }}
-        </button>
-        <button v-if="!sourceTemplateName" class="secondary-action" type="button" :disabled="busy" @click="runOnce">{{ t('builder.runOnce') }}</button>
-      </template>
-    </footer>
-  </section>
+    <AppLoading v-if="loading" :label="t('common.loading')" />
+    <template v-if="ready">
+      <div v-if="!quick" class="panel sheet-grid">
+        <label>{{ tr('场景名称', 'Scenario name') }}<input v-model.trim="name" class="control" :placeholder="tr('输入场景名称', 'Name your scenario')" required maxlength="120" /></label>
+        <label>{{ t('fields.description') }}<input v-model="description" class="control" :placeholder="tr('可选', 'Optional')" /></label>
+      </div>
+      <section v-for="(group, index) in stages" :key="index" class="page-stack">
+        <div v-if="!quick" class="stage-toolbar">
+          <strong>{{ tr('阶段 ', 'Stage ') + (index + 1) }}</strong>
+          <select v-model="group.mode" class="control compact" :aria-label="t('builder.stageStrategy')">
+            <option value="parallel">{{ t('builder.parallel') }}</option><option value="sequential">{{ t('builder.sequential') }}</option>
+          </select>
+          <button v-if="stages.length > 1" type="button" class="bare" :title="t('a11y.removeStep')" @click="stages.splice(index, 1)"><Trash2 :size="16" /></button>
+          <button class="text-action" type="button" @click="group.slots.push(slot())"><Plus :size="16" />{{ tr('添加负载', 'Add workload') }}</button>
+        </div>
+        <div v-for="(item, i) in group.slots" :key="item.current.job.id" class="workload-editor">
+          <div v-if="!quick" class="stage-toolbar">
+            <input v-model="item.current.job.name" class="control" :aria-label="tr('负载名称', 'Workload name')" :placeholder="tr('负载名称（可选）', 'Workload name (optional)')" />
+            <button type="button" class="bare" :disabled="group.slots.length < 2" :title="t('a11y.removeWorkload')" @click="group.slots.splice(i, 1)"><Trash2 :size="16" /></button>
+          </div>
+          <div class="bench-layout">
+            <RequestEditor :entry="item.current" @select="select(item, $event)" />
+            <LoadEditor :workload="item.current.job" />
+          </div>
+        </div>
+      </section>
+      <button v-if="!quick" class="secondary-action" type="button" @click="stages.push(stage())"><Plus :size="16" />{{ t('builder.addStep') }}</button>
+    </template>
+  </form>
+  <dialog v-if="quick" ref="dialog" class="editor-dialog">
+    <form @submit.prevent="submit('save')">
+      <div class="panel-heading">
+        <h2>{{ tr('保存为场景', 'Save scenario') }}</h2>
+        <button type="button" class="bare" :title="t('common.close')" @click="dialog?.close()"><X :size="17" /></button>
+      </div>
+      <label class="bench-field">{{ tr('场景名称', 'Scenario name') }}<input v-model.trim="name" required autofocus class="control" maxlength="120" /></label>
+      <label class="bench-field">{{ t('fields.description') }}<textarea v-model="description" class="control" /></label>
+      <p class="hint">{{ tr('请求配置会保存在本机。请使用测试凭据。', 'The configuration is saved locally. Use test credentials.') }}</p>
+      <AppError :message="error" />
+      <div class="page-title-actions">
+        <button class="secondary-action" type="button" @click="dialog?.close()">{{ t('common.cancel') }}</button>
+        <button class="primary-action" type="submit" :disabled="busy || !name">{{ t('common.save') }}</button>
+      </div>
+    </form>
+  </dialog>
 </template>
+
+<style scoped>
+.stage-toolbar, .scenario-title { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.stage-toolbar .text-action { margin-left: auto; }
+.stage-toolbar input { flex: 1; }
+.workload-editor { display: grid; gap: 12px; grid-template-columns: minmax(0,1fr); }
+</style>

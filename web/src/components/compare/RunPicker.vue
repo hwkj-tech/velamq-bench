@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n';
+import { runProtocols } from '@/components/run/metrics';
 import type { Run } from '@/api/types';
 
 const props = defineProps<{ runs: Run[]; selectedIds: string[] }>();
@@ -17,7 +18,7 @@ function checked(id: string) {
     <div class="compare-run-list">
       <label v-for="run in runs" :key="run.id" class="compare-run-row">
         <input type="checkbox" :checked="checked(run.id)" :disabled="!checked(run.id) && selectedIds.length >= 4" @change="emit('toggle', run.id)" />
-        <strong>{{ run.name }}</strong>
+        <strong>{{ runProtocols(run).join(' + ') }} · {{ run.name }}</strong>
         <span class="status-chip" :data-status="run.status">{{ t(`status.${run.status}`) }}</span>
         <span>{{ new Date(run.started_at).toLocaleString() }}</span>
       </label>

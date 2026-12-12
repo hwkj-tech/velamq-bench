@@ -1,122 +1,117 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
-import { RouterLink, useRouter } from 'vue-router';
-import { Cloud, Edit, Play, X } from 'lucide-vue-next';
+import { ArrowLeft, Edit, Flag, History, Layers3, Play } from 'lucide-vue-next';
+import { useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
-import { api } from '@/api/client';
+import { api, apiGet } from '@/api/client';
 import AppEmpty from '@/components/feedback/AppEmpty.vue';
-import type { AgentNode, Run, Scenario, SchedulingStrategy, Workload } from '@/api/types';
+import AppError from '@/components/feedback/AppError.vue';
+import { useCopy } from '@/composables/useCopy';
+import { useRuntimeStore } from '@/stores/runtime';
+import { useProfilesStore } from '@/stores/profiles';
+import { stageJobs } from '@/components/bench/draft';
+import { protocol } from '@/components/run/metrics';
+import type { Run, Scenario, Workload } from '@/api/types';
 
 const props = defineProps<{ id: string }>();
+const runtime = useRuntimeStore();
+const profiles = useProfilesStore();
 const router = useRouter();
-const { t } = useI18n();
-const scenario = ref<Scenario | null>(null);
+const { t, locale } = useI18n();
+const { tr } = useCopy();
+const scenario = ref<Scenario>();
 const runs = ref<Run[]>([]);
-const agents = ref<AgentNode[]>([]);
-const distributedOpen = ref(false);
-const distributedBusy = ref(false);
-const strategy = ref<SchedulingStrategy>('even');
-const selectedNodes = ref<string[]>([]);
-const requiredLabels = ref('');
+const busy = ref(false);
+const error = ref('');
 
 onMounted(async () => {
-  scenario.value = await api.scenario(props.id);
-  runs.value = await api.runs(80);
-  runs.value = runs.value.filter((run) => run.scenario_id === props.id);
-  agents.value = (await api.agents()).filter((node) => node.enabled && !node.draining && ['online', 'busy'].includes(node.status));
+  try {
+    [scenario.value, runs.value] = await Promise.all([
+      api.scenario(props.id),
+      apiGet<Run[]>('/api/v2/runs?limit=100&scenario_id=' + encodeURIComponent(props.id)),
+      profiles.load(),
+    ]);
+  } catch (err) {
+    error.value = String(err);
+  }
 });
 
 async function runAgain() {
-  const response = await api.runScenario(props.id);
-  await router.push(`/runs/${response.run_id}`);
-}
-
-async function runDistributed() {
-  distributedBusy.value = true;
+  busy.value = true;
   try {
-    const run = await api.startDistributedRun({
-      scenario_id: props.id,
-      node_ids: selectedNodes.value,
-      required_labels: requiredLabels.value.split(',').map((label) => label.trim()).filter(Boolean),
-      strategy: strategy.value,
-    });
-    await router.push(`/distributed-runs/${run.id}`);
+    const response = await api.runScenario(props.id);
+    runtime.attach(response.run_id);
+    await router.push('/runs/' + response.run_id);
+  } catch (err) {
+    error.value = String(err);
   } finally {
-    distributedBusy.value = false;
+    busy.value = false;
   }
 }
 
-function workloadsOf(scenario: Scenario): Workload[] {
-  return scenario.stages.flatMap((stage) =>
-    'parallel' in stage ? stage.parallel.workloads : stage.sequential.workloads,
-  );
+function target(job: Workload) {
+  if (job.request) {
+    const method = job.kind === 'http' ? job.request.method + ' ' : '';
+    return method + job.request.url.split('?')[0];
+  }
+  const broker = profiles.brokers.find(b => b.id === job.broker_profile_id);
+  const address = broker ? broker.protocol + '://' + broker.host + ':' + broker.port : tr('未找到 Broker', 'Missing broker');
+  return address + (job.kind === 'conn' ? '' : ' · ' + job.topics.topic_template);
 }
 </script>
 
 <template>
-  <section v-if="scenario" class="page-stack">
-    <div class="page-title">
-      <div>
-        <h1>{{ scenario.name }}</h1>
-        <p>{{ scenario.description || t('scenarios.detail') }}</p>
-      </div>
-      <div class="topbar-actions">
-        <RouterLink class="secondary-action" :to="`/scenarios/${scenario.id}/edit`">
-          <Edit :size="15" />
-          {{ t('common.edit') }}
-        </RouterLink>
-        <button class="primary-action" type="button" @click="runAgain">
-          <Play :size="15" />
-          {{ t('scenarios.runAgain') }}
-        </button>
-        <button class="secondary-action" type="button" @click="distributedOpen = true">
-          <Cloud :size="15" />
-          {{ t('distributed.run') }}
-        </button>
-      </div>
-    </div>
-
-    <div class="detail-grid">
-      <section class="panel">
-        <div class="panel-head">
-          <h2>{{ t('scenarios.workloads') }}</h2>
+  <section class="page-stack">
+    <AppError :message="error" />
+    <template v-if="scenario">
+      <div class="page-title">
+        <div>
+          <h1><RouterLink to="/scenarios" :title="t('scenarios.title')"><ArrowLeft :size="20" /></RouterLink> {{ scenario.name }}</h1>
+          <p v-if="scenario.description">{{ scenario.description }}</p>
         </div>
-        <div class="run-table">
-          <div v-for="workload in workloadsOf(scenario)" :key="workload.id || workload.name" class="run-row run-row-workload static">
-            <strong>{{ workload.name || workload.kind }}</strong>
-            <span>{{ workload.kind }}</span>
-            <span>{{ t('scenarios.clientCount', { count: workload.clients }) }}</span>
-            <span>{{ workload.topics.topic_template }}</span>
+        <div class="topbar-actions">
+          <RouterLink class="secondary-action" :to="'/scenarios/' + scenario.id + '/edit'">
+            <Edit :size="15" />{{ t('common.edit') }}
+          </RouterLink>
+          <button class="primary-action" type="button" :disabled="busy || !!runtime.activeRunId" @click="runAgain">
+            <Play :size="15" />{{ t('common.run') }}
+          </button>
+        </div>
+      </div>
+      <div class="detail-grid">
+        <section class="panel">
+          <div class="panel-heading"><h2><Layers3 :size="18" />{{ tr('执行计划', 'Execution plan') }}</h2></div>
+          <div v-for="(stage, i) in scenario.stages" :key="i">
+            <h3>{{ tr('阶段 ', 'Stage ') + (i + 1) }} · {{ 'parallel' in stage ? t('builder.parallel') : t('builder.sequential') }}</h3>
+            <div v-for="job in stageJobs(stage)" :key="job.id" class="task">
+              <strong><span>{{ protocol(job.kind) }}</span>{{ job.name || job.kind }}</strong>
+              <code>{{ target(job) }}</code>
+              <p>{{ t('scenarios.clientCount', { count: job.clients }) }} · {{ job.load.total_duration_ms / 1000 }} s · {{ t(`loadShape.${(job.kind === 'sub' || job.kind === 'conn' ? job.load.connect_shape : job.load.message_shape).shape}`) }}</p>
+            </div>
           </div>
-        </div>
-      </section>
-
-      <section class="panel">
-        <div class="panel-head">
-          <h2>{{ t('scenarios.runTimeline') }}</h2>
-        </div>
-        <div class="run-table">
-          <RouterLink v-for="run in runs" :key="run.id" class="run-row run-row-dashboard" :to="`/runs/${run.id}`">
-            <strong>{{ run.name }}</strong>
+        </section>
+        <section class="panel">
+          <div class="panel-heading"><h2><History :size="18" />{{ t('scenarios.runTimeline') }}</h2></div>
+          <RouterLink v-for="run in runs" :key="run.id" class="timeline" :to="'/runs/' + run.id">
+            <Flag v-if="run.id === scenario.baseline_run_id" :size="15" :aria-label="t('runDetail.baseline')" />
+            <span>{{ new Date(run.started_at).toLocaleString(locale, { hour12: false }) }}</span>
             <span class="status-chip" :data-status="run.status">{{ t(`status.${run.status}`) }}</span>
-            <span>{{ new Date(run.started_at).toLocaleString() }}</span>
           </RouterLink>
           <AppEmpty v-if="runs.length === 0" :title="t('scenarios.noRuns')" compact />
-        </div>
-      </section>
-    </div>
-
-    <section v-if="distributedOpen" class="panel distributed-launcher">
-      <div class="panel-head split"><div><h2>{{ t('distributed.launchTitle') }}</h2><p>{{ t('distributed.launchHint') }}</p></div><button class="icon-button" type="button" :aria-label="t('common.close')" @click="distributedOpen = false"><X :size="16" /></button></div>
-      <div class="sheet-grid">
-        <label><span>{{ t('distributed.strategy') }}</span><select v-model="strategy" class="control"><option value="even">{{ t('distributed.strategies.even') }}</option><option value="capacity_weighted">{{ t('distributed.strategies.capacity_weighted') }}</option><option value="selected">{{ t('distributed.strategies.selected') }}</option></select></label>
-        <label><span>{{ t('distributed.requiredLabels') }}</span><input v-model="requiredLabels" class="control" :placeholder="t('distributed.labelsHint')" /></label>
+        </section>
       </div>
-      <div class="distributed-node-picker">
-        <label v-for="agent in agents" :key="agent.id" class="node-pick"><input v-model="selectedNodes" type="checkbox" :value="agent.id" /><span><strong>{{ agent.name }}</strong><small>{{ agent.capabilities.max_clients.toLocaleString() }} clients · {{ agent.labels.join(', ') || t('nodes.noLabels') }}</small></span></label>
-        <AppEmpty v-if="agents.length === 0" :title="t('distributed.noNodes')" compact />
-      </div>
-      <div class="topbar-actions"><button class="primary-action" type="button" :disabled="distributedBusy || agents.length === 0 || (strategy === 'selected' && selectedNodes.length === 0)" @click="runDistributed"><Cloud :size="15" />{{ distributedBusy ? t('distributed.scheduling') : t('distributed.start') }}</button></div>
-    </section>
+    </template>
   </section>
 </template>
+
+<style scoped>
+.panel-heading { margin-bottom: 20px; }
+.detail-grid { align-items: start; }
+h3 { font-size: 14px; margin-top: 20px; color: var(--fg-muted); }
+.task { display: grid; gap: 8px; border: 1px solid var(--line-default); padding: 16px; border-radius: 9px; margin-top: 10px; overflow-wrap: anywhere; }
+.task span { color: var(--accent-primary); margin-right: 10px; }
+.task p, code { color: var(--fg-muted); font-size: 13px; }
+.timeline { display: flex; align-items: center; gap: 8px; padding-block: 12px; border-top: 1px solid var(--line-default); }
+.timeline:hover { color: var(--accent-primary); }
+.status-chip { margin-left: auto; }
+</style>

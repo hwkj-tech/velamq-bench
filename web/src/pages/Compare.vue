@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { useCopy } from '@/composables/useCopy';
+import { measureLabels } from '@/components/run/metrics';
 import { useI18n } from 'vue-i18n';
 import RunPicker from '@/components/compare/RunPicker.vue';
 import KpiDeltaTable from '@/components/compare/KpiDeltaTable.vue';
@@ -19,6 +21,8 @@ const selectedIds = ref<string[]>(String(route.query.ids ?? '').split(',').filte
 const baselineId = ref(selectedIds.value[0] ?? '');
 const compare = useCompareData();
 
+const { tr } = useCopy();
+const labels = computed(() => measureLabels(compare.items.value.flatMap(({ run }) => run.workloads), tr));
 const canCompare = computed(() => selectedIds.value.length >= 2);
 
 onMounted(async () => {
@@ -47,7 +51,7 @@ function toggleRun(id: string) {
         <p>{{ t('compare.subtitle') }}</p>
       </div>
       <select v-if="selectedIds.length" v-model="baselineId" class="control compact">
-        <option v-for="item in compare.items.value" :key="item.run.id" :value="item.run.id">{{ item.run.name }}</option>
+        <option v-for="item in compare.items.value" :key="item.run.id" :value="item.run.id">{{ item.run.name }} · {{ new Date(item.run.started_at).toLocaleString() }}</option>
       </select>
     </div>
 
@@ -58,10 +62,10 @@ function toggleRun(id: string) {
     <template v-else>
       <KpiDeltaTable :rows="compare.stats.value" :baseline-id="baselineId" />
       <div class="compare-chart-grid">
-        <OverlayChart :title="t('compare.charts.publishRate')" metric="publish_rate" :items="compare.items.value" />
+        <OverlayChart :title="labels.publishRate" metric="publish_rate" :items="compare.items.value" />
         <OverlayChart :title="t('compare.charts.p95')" metric="latency_p95_ms" :items="compare.items.value" />
         <OverlayChart :title="t('compare.charts.p99')" metric="latency_p99_ms" :items="compare.items.value" />
-        <OverlayChart :title="t('compare.charts.errors')" metric="error_rate" :items="compare.items.value" />
+        <OverlayChart :title="t('compare.table.errorRate')" metric="error_rate" :items="compare.items.value" />
       </div>
     </template>
   </section>

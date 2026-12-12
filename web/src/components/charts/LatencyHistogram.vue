@@ -2,62 +2,44 @@
 import { computed } from 'vue';
 import type { EChartsCoreOption } from 'echarts/core';
 import EChartBase from './EChartBase.vue';
-import { chartGrid, chartTooltip, valueAxis } from './chart-utils';
+import { chartGrid, valueAxis, emptyChartGraphic, chartInk } from './chart-utils';
+import { useCopy } from '@/composables/useCopy';
 import type { MetricSnapshot } from '@/api/types';
 
 const props = withDefaults(defineProps<{ snapshots: MetricSnapshot[]; height?: string }>(), { height: '300px' });
-const chartHeight = computed(() => props.height ?? '300px');
+const { tr } = useCopy();
 
 const option = computed<EChartsCoreOption>(() => {
-  const recent = props.snapshots.slice(-60);
-  const values = recent.flatMap((snapshot) => [
-    snapshot.latency_p50_ms,
-    snapshot.latency_p90_ms,
-    snapshot.latency_p95_ms,
-    snapshot.latency_p99_ms,
-  ]);
-  const max = Math.max(...values, 1);
-  const bucketSize = Math.max(1, Math.ceil(max / 12));
-  const buckets = Array.from({ length: 12 }, (_, index) => ({
-    label: `${index * bucketSize}-${(index + 1) * bucketSize}`,
-    count: 0,
-  }));
-  for (const value of values) {
-    const bucket = Math.min(buckets.length - 1, Math.floor(value / bucketSize));
-    const target = buckets[bucket];
-    if (target) target.count += 1;
+  const counts = new Map<number, number>();
+  for (const point of props.snapshots) {
+    for (const bucket of point.latency_histogram ?? []) {
+      counts.set(bucket.upper_bound_us, (counts.get(bucket.upper_bound_us) ?? 0) + bucket.count);
+    }
   }
+  const buckets = [...counts.entries()].sort(([a], [b]) => a - b);
   return {
-    animation: true,
-    animationDuration: 700,
-    tooltip: chartTooltip(),
-    grid: chartGrid(28, 48),
+    tooltip: { trigger: 'axis', confine: true, axisPointer: { type: 'shadow' } },
+    graphic: emptyChartGraphic(!buckets.length, tr('本次运行暂无延迟直方图数据', 'No latency histogram available for this run')),
+    grid: chartGrid(32, 28),
     xAxis: {
       type: 'category',
-      data: buckets.map((bucket) => bucket.label),
-      axisLabel: { color: '#6f93a8' },
-      axisLine: { lineStyle: { color: 'rgba(70,151,187,.35)' } },
+      data: buckets.map(([upper]) => `(${upper / 2000}, ${upper / 1000}] ms`),
+      axisLabel: { color: chartInk(), hideOverlap: true },
+      axisLine: { lineStyle: { color: 'rgba(128,140,166,.25)' } },
       axisTick: { show: false },
     },
-    yAxis: valueAxis(buckets.map((bucket) => bucket.count)),
+    yAxis: { ...valueAxis(buckets.map(([, count]) => count), tr('样本数', 'Samples')), minInterval: 1 },
     series: [{
-      name: 'samples',
+      name: tr('样本数', 'Samples'),
       type: 'bar',
-      barMaxWidth: 28,
-      itemStyle: {
-        color: { type: 'linear', x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: '#2ce5ff' }, { offset: 1, color: '#1465d4' }] },
-        borderColor: '#6eeaff',
-        borderWidth: 1,
-        borderRadius: [6, 6, 1, 1],
-        shadowColor: 'rgba(36,200,255,.4)',
-        shadowBlur: 12,
-      },
-      data: buckets.map((bucket) => bucket.count),
+      barMaxWidth: 46,
+      itemStyle: { color: '#7468ed', borderRadius: [5, 5, 0, 0] },
+      data: buckets.map(([, count]) => count),
     }],
   };
 });
 </script>
 
 <template>
-  <EChartBase :option="option" :height="chartHeight" />
+  <EChartBase :option="option" :height="props.height" />
 </template>

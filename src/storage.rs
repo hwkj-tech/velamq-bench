@@ -1,6 +1,9 @@
 #![allow(dead_code)]
 
 mod backfill;
+pub(crate) mod summary;
+
+use summary::summarize_snapshots;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -13,9 +16,10 @@ use crate::model::{
     AgentRegistration, AgentStatus, AgentTask, AgentTaskCreate, AgentTaskMetrics, AgentTaskSpec,
     AgentTaskStatus, Annotation, AnnotationCategory, AuthConfig, BenchConfig, BenchMode,
     BenchReport, BenchRun, BenchSpecimen, BenchStatus, BenchTemplate, BrokerProfile,
-    BrokerProtocol, DistributedRun, DistributedRunStatus, MetricSnapshot, Mqtt5Config, MqttVersion,
-    PayloadKind, PayloadProfile, QosLevel, Run, RunStats, RunStatus, RunWorkload, Scenario,
-    SchedulingStrategy, SpecimenUpdate, TemplateDraft, TlsConfig, Workload, normalize_labels,
+    BrokerProtocol, DistributedRun, DistributedRunStatus, LastWillConfig, MetricSnapshot,
+    Mqtt5Config, MqttVersion, PayloadKind, PayloadProfile, QosLevel, Run, RunStatus, RunWorkload,
+    Scenario, SchedulingStrategy, SpecimenUpdate, TemplateDraft, TlsConfig, WorkloadRateQuota,
+    WorkloadSnapshot, normalize_labels,
 };
 
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -58,6 +62,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0010_agent_task_telemetry",
         include_str!("storage/migrations/0010_agent_task_telemetry.sql"),
+    ),
+    (
+        "0011_agent_rate_control",
+        include_str!("storage/migrations/0011_agent_rate_control.sql"),
+    ),
+    (
+        "0012_broker_last_will",
+        include_str!("storage/migrations/0012_broker_last_will.sql"),
+    ),
+    (
+        "0013_latency_windows",
+        include_str!("storage/migrations/0013_latency_windows.sql"),
     ),
 ];
 
@@ -111,6 +127,7 @@ impl Storage {
                 "INTEGER NOT NULL DEFAULT 10",
             )?;
             ensure_column(&conn, "broker_profiles", "mqtt5_json", "TEXT")?;
+            ensure_column(&conn, "broker_profiles", "last_will_json", "TEXT")?;
             seed_default_templates(&conn)?;
             ensure_column(
                 &conn,
@@ -482,6 +499,31 @@ impl Storage {
         .await?
     }
 
+    pub async fn update_agent_task_rate_quotas(
+        &self,
+        task_id: &str,
+        quotas: Vec<WorkloadRateQuota>,
+    ) -> Result<Option<AgentTask>> {
+        let path = Arc::clone(&self.path);
+        let task_id = task_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<AgentTask>> {
+            let conn = Connection::open(path.as_ref())?;
+            let changed = conn.execute(
+                "UPDATE agent_tasks SET rate_quotas_json = ?1, control_revision = control_revision + 1, updated_at = ?2 WHERE id = ?3 AND status IN ('queued', 'leased', 'running')",
+                params![
+                    serde_json::to_string(&quotas)?,
+                    Utc::now().to_rfc3339(),
+                    task_id
+                ],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            load_agent_task(&conn, &task_id)
+        })
+        .await?
+    }
+
     pub async fn get_agent_task(&self, task_id: &str) -> Result<Option<AgentTask>> {
         let path = Arc::clone(&self.path);
         let task_id = task_id.to_string();
@@ -658,12 +700,22 @@ impl Storage {
         let id = id.to_string();
         tokio::task::spawn_blocking(move || -> Result<Option<DistributedRun>> {
             let mut conn = Connection::open(path.as_ref())?;
+            refresh_distributed_run(&conn, &id)?;
             let tx = conn.transaction()?;
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM distributed_runs WHERE id = ?1)",
-                params![id], |row| row.get(0)
-            )?;
-            if !exists { return Ok(None); }
+            let status = tx
+                .query_row(
+                    "SELECT status FROM distributed_runs WHERE id = ?1",
+                    params![id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(status) = status else {
+                return Ok(None);
+            };
+            if matches!(status.as_str(), "completed" | "partial" | "failed" | "stopped") {
+                tx.commit()?;
+                return load_distributed_run(&conn, &id);
+            }
             let now = Utc::now().to_rfc3339();
             tx.execute(
                 "UPDATE agent_tasks SET stop_requested = 1, updated_at = ?1 WHERE distributed_run_id = ?2 AND status IN ('queued', 'leased', 'running')",
@@ -819,9 +871,10 @@ impl Storage {
                     publish_rate, receive_rate, connect_rate, error_rate,
                     latency_count, latency_avg_ms, latency_min_ms, latency_p50_ms,
                     latency_p90_ms, latency_p95_ms, latency_p99_ms, latency_p999_ms,
-                    latency_max_ms, run_workload_id
+                    latency_max_ms, run_workload_id,
+                    latency_window_count, latency_window_sum_us, latency_histogram_json
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                 "#,
                 params![
                     snapshot.run_id,
@@ -848,6 +901,9 @@ impl Storage {
                         .run_workload_id
                         .clone()
                         .unwrap_or_else(|| backfill::legacy_run_workload_id(&snapshot.run_id)),
+                    snapshot.latency_window_count as i64,
+                    snapshot.latency_window_sum_us as i64,
+                    serde_json::to_string(&snapshot.latency_histogram)?,
                 ],
             )?;
             Ok(())
@@ -871,7 +927,8 @@ impl Storage {
                            publish_rate, receive_rate, connect_rate, error_rate,
                            latency_count, latency_avg_ms, latency_min_ms,
                            latency_p50_ms, latency_p90_ms, latency_p95_ms,
-                           latency_p99_ms, latency_p999_ms, latency_max_ms
+                           latency_p99_ms, latency_p999_ms, latency_max_ms,
+                           latency_window_count, latency_window_sum_us, latency_histogram_json
                       FROM metric_snapshots
                      WHERE run_id = ?1
                      ORDER BY id DESC
@@ -886,7 +943,8 @@ impl Storage {
                            publish_rate, receive_rate, connect_rate, error_rate,
                            latency_count, latency_avg_ms, latency_min_ms,
                            latency_p50_ms, latency_p90_ms, latency_p95_ms,
-                           latency_p99_ms, latency_p999_ms, latency_max_ms
+                           latency_p99_ms, latency_p999_ms, latency_max_ms,
+                           latency_window_count, latency_window_sum_us, latency_histogram_json
                       FROM metric_snapshots
                      ORDER BY id DESC
                      LIMIT ?1
@@ -958,7 +1016,8 @@ impl Storage {
                        publish_rate, receive_rate, connect_rate, error_rate,
                        latency_count, latency_avg_ms, latency_min_ms,
                        latency_p50_ms, latency_p90_ms, latency_p95_ms,
-                       latency_p99_ms, latency_p999_ms, latency_max_ms
+                       latency_p99_ms, latency_p999_ms, latency_max_ms,
+                       latency_window_count, latency_window_sum_us, latency_histogram_json
                   FROM metric_snapshots
                  WHERE run_id = ?1
                  ORDER BY id ASC
@@ -1343,14 +1402,14 @@ impl Storage {
             let Some(run) = RunRepo::new(&conn).get(&id)? else {
                 return Ok(None);
             };
-            let snapshots = list_snapshots_v2(&conn, &id, None, None, 20_000)?;
+            let snapshots = list_snapshots_v2(&conn, &id, None, None, i64::MAX as usize)?;
             let config = run
                 .workloads
                 .first()
                 .and_then(|workload| {
-                    serde_json::from_str::<Workload>(&workload.config_snapshot_json).ok()
+                    serde_json::from_str::<WorkloadSnapshot>(&workload.config_snapshot_json).ok()
                 })
-                .and_then(|workload| workload.flatten_to_legacy())
+                .map(|snapshot| snapshot.summary())
                 .unwrap_or_default();
             let specimen = BenchSpecimen {
                 id: format!("v2-specimen-{id}"),
@@ -1364,7 +1423,7 @@ impl Storage {
             let report_run = BenchRun {
                 id: id.clone(),
                 status: run_status_as_str(&run.status).to_string(),
-                mode: config.mode.as_str().to_string(),
+                mode: run_mode(&run.workloads, &config).into(),
                 config,
                 started_at: run.started_at,
                 stopped_at: run.stopped_at,
@@ -1562,7 +1621,7 @@ impl<'a> BrokerProfileRepo<'a> {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT id, name, protocol, mqtt_version, host, port, websocket_path, tls_json, auth_json,
-                   keepalive_secs, connection_timeout_secs, clean_session, mqtt5_json, created_at, updated_at
+                   keepalive_secs, connection_timeout_secs, clean_session, mqtt5_json, last_will_json, created_at, updated_at
               FROM broker_profiles
           ORDER BY updated_at DESC
             "#,
@@ -1574,7 +1633,7 @@ impl<'a> BrokerProfileRepo<'a> {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT id, name, protocol, mqtt_version, host, port, websocket_path, tls_json, auth_json,
-                   keepalive_secs, connection_timeout_secs, clean_session, mqtt5_json, created_at, updated_at
+                   keepalive_secs, connection_timeout_secs, clean_session, mqtt5_json, last_will_json, created_at, updated_at
               FROM broker_profiles
              WHERE id = ?1
             "#,
@@ -1600,13 +1659,18 @@ impl<'a> BrokerProfileRepo<'a> {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let last_will_json = profile
+            .last_will
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         self.conn.execute(
             r#"
             INSERT INTO broker_profiles (
                 id, name, protocol, mqtt_version, host, port, websocket_path, tls_json, auth_json,
-                keepalive_secs, connection_timeout_secs, clean_session, mqtt5_json, created_at, updated_at
+                keepalive_secs, connection_timeout_secs, clean_session, mqtt5_json, last_will_json, created_at, updated_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 protocol = excluded.protocol,
@@ -1620,6 +1684,7 @@ impl<'a> BrokerProfileRepo<'a> {
                 connection_timeout_secs = excluded.connection_timeout_secs,
                 clean_session = excluded.clean_session,
                 mqtt5_json = excluded.mqtt5_json,
+                last_will_json = excluded.last_will_json,
                 updated_at = excluded.updated_at
             "#,
             params![
@@ -1636,6 +1701,7 @@ impl<'a> BrokerProfileRepo<'a> {
                 profile.connection_timeout_secs as i64,
                 if profile.clean_session { 1 } else { 0 },
                 mqtt5_json,
+                last_will_json,
                 profile.created_at.to_rfc3339(),
                 profile.updated_at.to_rfc3339(),
             ],
@@ -1847,9 +1913,9 @@ impl<'a> RunRepo<'a> {
             .workloads
             .first()
             .and_then(|workload| {
-                serde_json::from_str::<Workload>(&workload.config_snapshot_json).ok()
+                serde_json::from_str::<WorkloadSnapshot>(&workload.config_snapshot_json).ok()
             })
-            .and_then(|workload| workload.flatten_to_legacy())
+            .map(|snapshot| snapshot.summary())
             .unwrap_or_default();
         let config_json = serde_json::to_string(&config)?;
         self.conn.execute(
@@ -1865,7 +1931,7 @@ impl<'a> RunRepo<'a> {
             params![
                 run.id,
                 run_status_as_str(&run.status),
-                config.mode.as_str(),
+                run_mode(&run.workloads, &config),
                 config_json,
                 run.started_at.to_rfc3339(),
                 run.stopped_at.map(|value| value.to_rfc3339()),
@@ -1894,7 +1960,7 @@ impl<'a> RunRepo<'a> {
                 workload.id,
                 workload.run_id,
                 workload.workload_id,
-                workload_kind_as_str(&workload.kind),
+                workload.kind.as_str(),
                 workload.config_snapshot_json,
             ],
         )?;
@@ -1907,7 +1973,7 @@ impl<'a> RunRepo<'a> {
             SELECT id, run_id, workload_id, kind, config_snapshot_json
               FROM run_workloads
              WHERE run_id = ?1
-          ORDER BY id ASC
+          ORDER BY rowid ASC
             "#,
         )?;
         collect_rows(stmt.query_map(params![run_id], map_run_workload)?)
@@ -2324,7 +2390,8 @@ fn list_snapshots_v2(
                publish_rate, receive_rate, connect_rate, error_rate,
                latency_count, latency_avg_ms, latency_min_ms,
                latency_p50_ms, latency_p90_ms, latency_p95_ms,
-               latency_p99_ms, latency_p999_ms, latency_max_ms
+               latency_p99_ms, latency_p999_ms, latency_max_ms,
+               latency_window_count, latency_window_sum_us, latency_histogram_json
           FROM metric_snapshots
          WHERE run_id = ?1
            AND (?2 IS NULL OR run_workload_id = ?2)
@@ -2351,8 +2418,9 @@ fn map_broker_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrokerProfile
     let tls_json: Option<String> = row.get(7)?;
     let auth_json: Option<String> = row.get(8)?;
     let mqtt5_json: Option<String> = row.get(12)?;
-    let created_at: String = row.get(13)?;
-    let updated_at: String = row.get(14)?;
+    let last_will_json: Option<String> = row.get(13)?;
+    let created_at: String = row.get(14)?;
+    let updated_at: String = row.get(15)?;
     Ok(BrokerProfile {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -2367,6 +2435,7 @@ fn map_broker_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<BrokerProfile
         connection_timeout_secs: row.get::<_, i64>(10)? as u16,
         clean_session: row.get::<_, i64>(11)? != 0,
         mqtt5: parse_json_option::<Mqtt5Config>(mqtt5_json)?,
+        last_will: parse_json_option::<LastWillConfig>(last_will_json)?,
         created_at: parse_utc(&created_at).map_err(to_sql_error)?,
         updated_at: parse_utc(&updated_at).map_err(to_sql_error)?,
     })
@@ -2389,8 +2458,8 @@ fn load_agent_node(conn: &Connection, id: &str) -> Result<Option<AgentNode>> {
 
 const AGENT_TASK_SELECT: &str = r#"
     SELECT id, distributed_run_id, node_id, attempt, idempotency_key, spec_json, status,
-           lease_id, lease_expires_at, stop_requested, started_at, finished_at, error,
-           created_at, updated_at
+           lease_id, lease_expires_at, stop_requested, control_revision, rate_quotas_json,
+           started_at, finished_at, error, created_at, updated_at
       FROM agent_tasks
 "#;
 
@@ -2437,11 +2506,13 @@ fn map_agent_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTask> {
         lease_id: row.get(7)?,
         lease_expires_at: parse_optional_time(8)?,
         stop_requested: row.get::<_, i64>(9)? != 0,
-        started_at: parse_optional_time(10)?,
-        finished_at: parse_optional_time(11)?,
-        error: row.get(12)?,
-        created_at: parse_utc(&row.get::<_, String>(13)?).map_err(to_sql_error)?,
-        updated_at: parse_utc(&row.get::<_, String>(14)?).map_err(to_sql_error)?,
+        control_revision: row.get::<_, i64>(10)? as u64,
+        rate_quotas: parse_json::<Vec<WorkloadRateQuota>>(&row.get::<_, String>(11)?)?,
+        started_at: parse_optional_time(12)?,
+        finished_at: parse_optional_time(13)?,
+        error: row.get(14)?,
+        created_at: parse_utc(&row.get::<_, String>(15)?).map_err(to_sql_error)?,
+        updated_at: parse_utc(&row.get::<_, String>(16)?).map_err(to_sql_error)?,
     })
 }
 
@@ -2702,16 +2773,21 @@ fn parse_run_status(status: &str) -> RunStatus {
     }
 }
 
-fn workload_kind_as_str(kind: &crate::model::WorkloadKind) -> &'static str {
-    match kind {
-        crate::model::WorkloadKind::Pub => "pub",
-        crate::model::WorkloadKind::Sub => "sub",
-        crate::model::WorkloadKind::Conn => "conn",
+fn run_mode(workloads: &[RunWorkload], config: &BenchConfig) -> &'static str {
+    if workloads
+        .iter()
+        .any(|item| item.kind.protocol_family() != config.mode.protocol_family())
+    {
+        "mixed"
+    } else {
+        config.mode.as_str()
     }
 }
 
 fn parse_workload_kind(kind: &str) -> crate::model::WorkloadKind {
     match kind {
+        "http" => crate::model::WorkloadKind::Http,
+        "websocket" => crate::model::WorkloadKind::Websocket,
         "sub" => crate::model::WorkloadKind::Sub,
         "conn" => crate::model::WorkloadKind::Conn,
         _ => crate::model::WorkloadKind::Pub,
@@ -2869,9 +2945,9 @@ fn map_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<MetricSnapshot> {
         connect_rate: row.get(10)?,
         error_rate: row.get(11)?,
         latency_count: row.get::<_, i64>(12)? as u64,
-        latency_window_count: 0,
-        latency_window_sum_us: 0,
-        latency_histogram: Vec::new(),
+        latency_window_count: row.get::<_, i64>(21)? as u64,
+        latency_window_sum_us: row.get::<_, i64>(22)? as u64,
+        latency_histogram: serde_json::from_str(&row.get::<_, String>(23)?).unwrap_or_default(),
         latency_avg_ms: row.get(13)?,
         latency_min_ms: row.get(14)?,
         latency_p50_ms: row.get(15)?,
@@ -2881,83 +2957,6 @@ fn map_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<MetricSnapshot> {
         latency_p999_ms: row.get(19)?,
         latency_max_ms: row.get(20)?,
     })
-}
-
-fn summarize_snapshots(snapshots: &[MetricSnapshot]) -> RunStats {
-    let Some(last) = snapshots.last() else {
-        return RunStats::default();
-    };
-
-    let duration_secs = (last.elapsed_ms as f64 / 1000.0).max(0.001);
-    let mut stats = RunStats {
-        duration_ms: last.elapsed_ms,
-        sample_count: snapshots.len() as u64,
-        max_connected: snapshots
-            .iter()
-            .map(|snapshot| snapshot.connected)
-            .max()
-            .unwrap_or(0),
-        total_published: last.published,
-        total_received: last.received,
-        total_errors: last.errors,
-        avg_publish_rate: last.published as f64 / duration_secs,
-        avg_receive_rate: last.received as f64 / duration_secs,
-        avg_connect_rate: average(snapshots.iter().map(|snapshot| snapshot.connect_rate)),
-        avg_error_rate: last.errors as f64 / duration_secs,
-        max_publish_rate: max_f64(snapshots.iter().map(|snapshot| snapshot.publish_rate)),
-        max_receive_rate: max_f64(snapshots.iter().map(|snapshot| snapshot.receive_rate)),
-        max_connect_rate: max_f64(snapshots.iter().map(|snapshot| snapshot.connect_rate)),
-        max_error_rate: max_f64(snapshots.iter().map(|snapshot| snapshot.error_rate)),
-        latency_count: last.latency_count,
-        ..RunStats::default()
-    };
-
-    let mut previous_latency_count = 0_u64;
-    let mut weighted_latency_sum = 0.0;
-    let mut weighted_latency_count = 0_u64;
-    for snapshot in snapshots {
-        let delta_count = snapshot
-            .latency_count
-            .saturating_sub(previous_latency_count);
-        previous_latency_count = snapshot.latency_count;
-
-        if delta_count > 0 {
-            weighted_latency_sum += snapshot.latency_avg_ms * delta_count as f64;
-            weighted_latency_count += delta_count;
-            if stats.latency_min_ms == 0.0
-                || (snapshot.latency_min_ms > 0.0 && snapshot.latency_min_ms < stats.latency_min_ms)
-            {
-                stats.latency_min_ms = snapshot.latency_min_ms;
-            }
-            if snapshot.latency_max_ms > stats.latency_max_ms {
-                stats.latency_max_ms = snapshot.latency_max_ms;
-            }
-            stats.latency_p50_ms = stats.latency_p50_ms.max(snapshot.latency_p50_ms);
-            stats.latency_p90_ms = stats.latency_p90_ms.max(snapshot.latency_p90_ms);
-            stats.latency_p95_ms = stats.latency_p95_ms.max(snapshot.latency_p95_ms);
-            stats.latency_p99_ms = stats.latency_p99_ms.max(snapshot.latency_p99_ms);
-            stats.latency_p999_ms = stats.latency_p999_ms.max(snapshot.latency_p999_ms);
-        }
-    }
-    if weighted_latency_count > 0 {
-        stats.latency_avg_ms = weighted_latency_sum / weighted_latency_count as f64;
-    }
-
-    stats
-}
-
-fn average(values: impl Iterator<Item = f64>) -> f64 {
-    let mut sum = 0.0;
-    let mut count = 0_u64;
-    for value in values {
-        sum += value;
-        count += 1;
-    }
-    if count == 0 { 0.0 } else { sum / count as f64 }
-}
-
-fn max_f64(values: impl Iterator<Item = f64>) -> f64 {
-    values.fold(0.0, f64::max)
 }
 
 fn parse_utc(value: &str) -> Result<DateTime<Utc>> {

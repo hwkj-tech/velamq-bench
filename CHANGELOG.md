@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0
+
+- Added HTTP/HTTPS and native WS/WSS workloads alongside MQTT, with response checks, timeouts and mixed-protocol stages.
+- Redesigned the workbench, scenario editor, template library, live results, history and baseline comparison.
+- Added MQTT JSON templates and per-publisher counters.
+- Aligned reports across workloads, persisted latency histograms, and added local integration tests for all three protocols.
+- Returned VelaMQ Bench to a single-machine architecture and removed the remote Agent binary, node management UI, distributed-run routes, Agent APIs, and Agent deployment documentation.
+- Changed cross-platform Releases back to one `velamq-bench` service archive per target.
+- Added local aggregate publish pacing so all clients in one workload can share a total rate limit.
+- Expanded MQTTX-style Broker profiles with Last Will, MQTT 5 CONNECT User Properties and response information, plus a save-and-test workflow.
+- Added explicit system-CA one-way TLS, custom-CA one-way TLS, and mTLS modes so MQTTS/WSS only require client certificates for mutual authentication.
+- Fixed scenario execution so TLS, MQTT version, connection timeout, session, and MQTT 5 Broker profile options reach the actual load clients.
+- Kept historical Agent database structures as inert compatibility data to avoid destructive upgrades.
+- Reduced the Web console's monolithic JavaScript entry by splitting chart/runtime vendors and removing unused UI libraries.
+
 ## 0.3.0
 
 - Added MQTT 3.1.1 and MQTT 5 broker profiles over TCP, TLS, WebSocket, and secure WebSocket, including mTLS and MQTT 5 connection properties.
@@ -8,6 +23,7 @@
 - Added global/per-node distributed charts, mergeable latency histograms, and distributed CSV export.
 - Added Nodes and Distributed Run UI, deployment documentation, and cross-platform Agent release packaging.
 - Split every platform Release into a `velamq-bench` service package and a separate `velamq-bench-agent` package.
+- Added switchable Simplified Chinese and English README documentation to the repository and Release packages.
 
 ## 0.2.0
 

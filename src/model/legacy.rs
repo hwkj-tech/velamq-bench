@@ -1,23 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum BenchMode {
-    Conn,
-    Sub,
-    Pub,
-}
-
-impl BenchMode {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Conn => "conn",
-            Self::Sub => "sub",
-            Self::Pub => "pub",
-        }
-    }
-}
+pub use super::WorkloadKind as BenchMode;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -76,6 +60,7 @@ pub struct BenchConfig {
     pub keepalive_secs: u16,
     pub connection_timeout_secs: u16,
     pub clean_session: bool,
+    pub last_will: Option<super::LastWillConfig>,
     pub mqtt5: Option<super::Mqtt5Config>,
     pub client_id_template: String,
     pub topic: String,
@@ -83,6 +68,8 @@ pub struct BenchConfig {
     pub retain: bool,
     pub payload_size: usize,
     pub payload_timestamp: bool,
+    #[serde(skip)]
+    pub payload_program: Option<std::sync::Arc<crate::bench::PayloadProgram>>,
     pub message_interval_ms: u64,
     pub duration_secs: u64,
     pub sample_interval_ms: u64,
@@ -170,6 +157,7 @@ impl Default for BenchConfig {
             keepalive_secs: 30,
             connection_timeout_secs: 10,
             clean_session: true,
+            last_will: None,
             mqtt5: None,
             client_id_template: "velamq-{mode}-{i}".to_string(),
             topic: "velamq/bench/{i}".to_string(),
@@ -177,6 +165,7 @@ impl Default for BenchConfig {
             retain: false,
             payload_size: 256,
             payload_timestamp: true,
+            payload_program: None,
             message_interval_ms: 1000,
             duration_secs: 60,
             sample_interval_ms: 1000,
@@ -228,6 +217,27 @@ impl BenchConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.mode.is_request()
+            || matches!(
+                self.protocol,
+                super::BrokerProtocol::Http | super::BrokerProtocol::Https
+            )
+        {
+            return Err("HTTP and WebSocket workloads require the v2 scenarios or runs API".into());
+        }
+        if self.mqtt_version == super::MqttVersion::V5_0 && self.keepalive_secs < 5 {
+            return Err("MQTT 5 keepalive_secs must be at least 5".into());
+        }
+        if self
+            .start_number
+            .checked_add(self.clients.saturating_sub(1) as u64)
+            .is_none()
+        {
+            return Err("client index exceeds the supported range".into());
+        }
+        if !self.clean_session && self.client_id_template.trim().is_empty() {
+            return Err("client ID is required for persistent sessions".into());
+        }
         if self.clients > 100_000 {
             return Err("clients must be <= 100000".to_string());
         }
@@ -266,11 +276,8 @@ impl BenchConfig {
         super::Workload {
             id: format!("wl-{}", uuid::Uuid::new_v4()),
             name: format!("{} workload", self.mode.as_str()),
-            kind: match self.mode {
-                BenchMode::Conn => super::WorkloadKind::Conn,
-                BenchMode::Sub => super::WorkloadKind::Sub,
-                BenchMode::Pub => super::WorkloadKind::Pub,
-            },
+            kind: self.mode.clone(),
+            request: None,
             broker_profile_id: broker_id.to_string(),
             payload_profile_id: payload_id.map(ToOwned::to_owned),
             clients: self.clients as u64,
@@ -290,6 +297,7 @@ impl BenchConfig {
                 message_shape: super::LoadShape::Flat {
                     rate: interval_ms_to_rate(self.message_interval_ms),
                 },
+                message_rate_scope: super::RateScope::PerClient,
                 total_duration_ms: self.duration_secs.saturating_mul(1000),
             },
             network_bind_mode: self.network_bind_mode.clone(),
@@ -301,19 +309,22 @@ impl BenchConfig {
 
 impl super::Workload {
     pub fn flatten_to_legacy(&self) -> Option<BenchConfig> {
-        let super::LoadShape::Flat { rate: connect_rate } = self.load.connect_shape else {
+        if self.kind.is_request()
+            || !matches!(self.load.connect_shape, super::LoadShape::Flat { .. })
+            || !matches!(self.load.message_shape, super::LoadShape::Flat { .. })
+        {
             return None;
-        };
-        let super::LoadShape::Flat { rate: message_rate } = self.load.message_shape else {
-            return None;
-        };
+        }
+        Some(self.summary_config())
+    }
 
+    // The v1 metadata shape remains in the report API. Never expose HTTP
+    // query parameters, headers or bodies in its endpoint summary.
+    pub(crate) fn summary_config(&self) -> BenchConfig {
         let mut config = BenchConfig::default();
-        config.mode = match self.kind {
-            super::WorkloadKind::Conn => BenchMode::Conn,
-            super::WorkloadKind::Sub => BenchMode::Sub,
-            super::WorkloadKind::Pub => BenchMode::Pub,
-        };
+        config.mode = self.kind.clone();
+        let connect_rate = self.load.connect_shape.instant_rate(0);
+        let message_rate = self.load.message_shape.instant_rate(0);
         config.clients = self.clients as usize;
         config.start_number = self.start_number;
         config.connect_rate = connect_rate.max(0.0).round() as u32;
@@ -322,11 +333,28 @@ impl super::Workload {
         config.qos = self.qos;
         config.retain = self.retain;
         config.message_interval_ms = rate_to_interval_ms(message_rate);
-        config.duration_secs = self.load.total_duration_ms / 1000;
+        config.duration_secs = self.load.total_duration_ms.div_ceil(1000);
         config.sample_interval_ms = self.sample_interval_ms;
         config.network_bind_mode = self.network_bind_mode.clone();
         config.bind_interfaces = self.bind_interfaces.clone();
-        Some(config)
+        if self.kind.is_request() {
+            if let Some(request) = &self.request {
+                if let Ok(url) = reqwest::Url::parse(&request.url) {
+                    config.host = url.host_str().unwrap_or_default().to_string();
+                    config.port = url.port_or_known_default().unwrap_or_default();
+                    config.protocol = super::BrokerProtocol::from_storage(url.scheme());
+                }
+                config.topic = if self.kind == BenchMode::Http {
+                    request.method.to_ascii_uppercase()
+                } else {
+                    "WS".into()
+                };
+                config.connection_timeout_secs = request.timeout_ms.div_ceil(1000) as u16;
+                config.payload_size = request.body.len();
+                config.payload_timestamp = false;
+            }
+        }
+        config
     }
 }
 

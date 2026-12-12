@@ -1,66 +1,68 @@
-import { computed, ref } from 'vue';
-import { api } from '@/api/client';
+import { computed, ref, shallowRef } from 'vue';
+import { api, apiGet } from '@/api/client';
 import type { MetricSnapshot, Run } from '@/api/types';
+import { aggregateSeries, alignSamples } from '@/components/run/metrics';
+
+export interface ReportStats {
+  duration_ms: number;
+  max_connected: number;
+  total_published: number;
+  total_received: number;
+  total_errors: number;
+  avg_publish_rate: number;
+  avg_receive_rate: number;
+  avg_error_rate: number;
+  latency_avg_ms: number;
+  latency_p95_ms: number;
+  latency_p99_ms: number;
+}
 
 export interface CompareRunData {
   run: Run;
+  stats: ReportStats;
   snapshots: MetricSnapshot[];
 }
 
+export function loadReport(id: string) {
+  return apiGet<{ stats: ReportStats; snapshots: MetricSnapshot[] }>(`/api/v2/runs/${id}/report`);
+}
+
 export function useCompareData() {
-  const items = ref<CompareRunData[]>([]);
+  const items = shallowRef<CompareRunData[]>([]);
   const loading = ref(false);
   const error = ref('');
+  let revision = 0;
 
   const stats = computed(() =>
-    items.value.map((item) => {
-      const latest = item.snapshots.at(-1);
-      const avg = average(item.snapshots);
-      return {
-        run: item.run,
-        published: latest?.published ?? 0,
-        received: latest?.received ?? 0,
-        p95: avg.p95,
-        p99: avg.p99,
-        errorRate: avg.errorRate,
-        publishRate: avg.publishRate,
-      };
-    }),
+    items.value.map(({ run, stats }) => ({
+      run,
+      published: stats.total_published,
+      received: stats.total_received,
+      p95: stats.latency_p95_ms,
+      p99: stats.latency_p99_ms,
+      errorRate: stats.avg_error_rate,
+      publishRate: stats.avg_publish_rate,
+    })),
   );
 
   async function load(ids: string[]) {
-    if (ids.length === 0) {
-      items.value = [];
-      return;
-    }
-    loading.value = true;
+    const current = ++revision;
+    loading.value = ids.length > 0;
     error.value = '';
+    items.value = [];
     try {
-      items.value = await Promise.all(
-        ids.map(async (id) => ({
-          run: await api.run(id),
-          snapshots: await api.runSnapshots(id, 1200),
-        })),
-      );
+      const next = await Promise.all(ids.map(async (id) => {
+        const [run, report] = await Promise.all([api.run(id), loadReport(id)]);
+        const snapshots = aggregateSeries(alignSamples(report.snapshots));
+        return { run, stats: report.stats, snapshots };
+      }));
+      if (revision === current) items.value = next;
     } catch (err) {
-      error.value = err instanceof Error ? err.message : String(err);
+      if (revision === current) error.value = err instanceof Error ? err.message : String(err);
     } finally {
-      loading.value = false;
+      if (revision === current) loading.value = false;
     }
   }
 
   return { items, stats, loading, error, load };
-}
-
-function average(snapshots: MetricSnapshot[]) {
-  const count = Math.max(snapshots.length, 1);
-  return snapshots.reduce(
-    (acc, snapshot) => ({
-      p95: acc.p95 + snapshot.latency_p95_ms / count,
-      p99: acc.p99 + snapshot.latency_p99_ms / count,
-      errorRate: acc.errorRate + snapshot.error_rate / count,
-      publishRate: acc.publishRate + snapshot.publish_rate / count,
-    }),
-    { p95: 0, p99: 0, errorRate: 0, publishRate: 0 },
-  );
 }

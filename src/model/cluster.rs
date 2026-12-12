@@ -22,6 +22,8 @@ pub struct AgentCapabilities {
     pub cpu_cores: u32,
     pub memory_bytes: u64,
     pub max_clients: u64,
+    pub max_connect_rate: f64,
+    pub max_publish_rate: f64,
     pub features: Vec<String>,
 }
 
@@ -135,6 +137,8 @@ pub struct AgentTask {
     pub lease_id: Option<String>,
     pub lease_expires_at: Option<DateTime<Utc>>,
     pub stop_requested: bool,
+    pub control_revision: u64,
+    pub rate_quotas: Vec<WorkloadRateQuota>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub error: Option<String>,
@@ -172,6 +176,22 @@ pub struct AgentTaskComplete {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentTaskControl {
     pub stop_requested: bool,
+    pub control_revision: u64,
+    pub rate_quotas: Vec<WorkloadRateQuota>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkloadRateQuota {
+    pub workload_id: String,
+    pub connect_rate: Option<f64>,
+    pub message_rate: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DistributedRateUpdate {
+    pub connect_rate: Option<f64>,
+    pub publish_rate: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -310,6 +330,13 @@ impl AgentRegistration {
         validate_labels(&self.labels)?;
         if self.capabilities.max_clients > 1_000_000 {
             return Err("agent max_clients must be <= 1000000".to_string());
+        }
+        if !self.capabilities.max_connect_rate.is_finite()
+            || self.capabilities.max_connect_rate < 0.0
+            || !self.capabilities.max_publish_rate.is_finite()
+            || self.capabilities.max_publish_rate < 0.0
+        {
+            return Err("agent rate capabilities must be finite and non-negative".to_string());
         }
         Ok(())
     }

@@ -1,34 +1,18 @@
 export type RunStatus = 'pending' | 'running' | 'completed' | 'stopped' | 'failed';
-export type WorkloadKind = 'pub' | 'sub' | 'conn';
+export type MqttKind = 'pub' | 'sub' | 'conn';
+export type WorkloadKind = MqttKind | 'http' | 'websocket';
+
+export interface RequestConfig {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: string;
+  timeout_ms: number;
+  expected_status: number | null;
+}
 export type QosLevel = 'qos0' | 'qos1' | 'qos2';
 export type NetworkBindMode = 'system' | 'auto_random' | 'auto_round_robin' | 'manual_random' | 'manual_round_robin';
 export type BrokerProtocol = 'mqtt' | 'mqtts' | 'ws' | 'wss';
-export type AgentStatus = 'online' | 'busy' | 'draining' | 'offline' | 'disabled';
-
-export interface AgentCapabilities {
-  os: string;
-  arch: string;
-  version: string;
-  cpu_cores: number;
-  memory_bytes: number;
-  max_clients: number;
-  features: string[];
-}
-
-export interface AgentNode {
-  id: string;
-  instance_id: string;
-  name: string;
-  status: AgentStatus;
-  enabled: boolean;
-  draining: boolean;
-  labels: string[];
-  capabilities: AgentCapabilities;
-  current_task_id?: string | null;
-  last_seen_at: string;
-  created_at: string;
-  updated_at: string;
-}
 export type MqttVersion = 'v3_1_1' | 'v5_0';
 export type AuthConfig =
   | { kind: 'user_password'; username: string; password: string }
@@ -51,6 +35,23 @@ export interface Mqtt5Config {
   maximum_packet_size?: number | null;
   topic_alias_maximum?: number | null;
   request_problem_information: boolean;
+  request_response_information: boolean;
+  user_properties: UserProperty[];
+}
+
+export interface UserProperty {
+  key: string;
+  value: string;
+}
+
+export interface LastWillConfig {
+  topic: string;
+  payload: string;
+  qos: QosLevel;
+  retain: boolean;
+  delay_interval_secs?: number | null;
+  message_expiry_interval_secs?: number | null;
+  content_type?: string | null;
 }
 
 export interface MetricSnapshot {
@@ -78,43 +79,6 @@ export interface MetricSnapshot {
   latency_p99_ms: number;
   latency_p999_ms: number;
   latency_max_ms: number;
-}
-
-export type AgentTaskStatus = 'queued' | 'leased' | 'running' | 'completed' | 'failed' | 'stopped' | 'expired';
-export type SchedulingStrategy = 'selected' | 'even' | 'capacity_weighted';
-export type DistributedRunStatus = 'pending' | 'running' | 'completed' | 'partial' | 'failed' | 'stopped';
-
-export interface AgentTask {
-  id: string;
-  distributed_run_id?: string | null;
-  node_id: string;
-  attempt: number;
-  status: AgentTaskStatus;
-  stop_requested: boolean;
-  started_at?: string | null;
-  finished_at?: string | null;
-  error?: string | null;
-  spec: { scenario: Scenario };
-}
-
-export interface DistributedRun {
-  id: string;
-  scenario_id: string;
-  name: string;
-  strategy: SchedulingStrategy;
-  node_ids: string[];
-  required_labels: string[];
-  status: DistributedRunStatus;
-  tasks: AgentTask[];
-  created_at: string;
-  started_at?: string | null;
-  stopped_at?: string | null;
-}
-
-export interface DistributedMetrics {
-  run_id: string;
-  summary: MetricSnapshot[];
-  nodes: Array<{ task_id: string; node_id: string; snapshots: MetricSnapshot[] }>;
 }
 
 export interface RuntimeView {
@@ -150,6 +114,7 @@ export interface BrokerProfile {
   keepalive_secs: number;
   connection_timeout_secs: number;
   clean_session: boolean;
+  last_will?: LastWillConfig | null;
   mqtt5?: Mqtt5Config | null;
   created_at: string;
   updated_at: string;
@@ -181,6 +146,7 @@ export type PayloadKind =
 export interface LoadProfile {
   connect_shape: LoadShape;
   message_shape: LoadShape;
+  message_rate_scope: 'per_client' | 'cluster_total';
   total_duration_ms: number;
 }
 
@@ -195,6 +161,8 @@ export interface Workload {
   id: string;
   name: string;
   kind: WorkloadKind;
+  request?: RequestConfig | null;
+  broker_endpoint?: Pick<BrokerProfile, 'host' | 'port' | 'protocol'>;
   broker_profile_id: string;
   payload_profile_id?: string | null;
   clients: number;
@@ -264,7 +232,7 @@ export interface StartResponse {
 }
 
 export interface BenchConfig {
-  mode: WorkloadKind;
+  mode: MqttKind;
   protocol: BrokerProtocol;
   host: string;
   port: number;

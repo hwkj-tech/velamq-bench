@@ -16,6 +16,7 @@ pub struct BrokerProfile {
     pub keepalive_secs: u16,
     pub connection_timeout_secs: u16,
     pub clean_session: bool,
+    pub last_will: Option<LastWillConfig>,
     pub mqtt5: Option<Mqtt5Config>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -37,6 +38,7 @@ impl Default for BrokerProfile {
             keepalive_secs: 30,
             connection_timeout_secs: 10,
             clean_session: true,
+            last_will: None,
             mqtt5: None,
             created_at: now,
             updated_at: now,
@@ -46,6 +48,9 @@ impl Default for BrokerProfile {
 
 impl BrokerProfile {
     pub fn validate(&self) -> Result<(), String> {
+        if matches!(self.protocol, BrokerProtocol::Http | BrokerProtocol::Https) {
+            return Err("HTTP requests must use an HTTP workload".into());
+        }
         if self.host.trim().is_empty() || self.host.len() > 253 {
             return Err("broker host is required and must be <= 253 characters".to_string());
         }
@@ -86,6 +91,9 @@ impl BrokerProfile {
             }
         }
         if self.mqtt_version == MqttVersion::V5_0 {
+            if self.keepalive_secs < 5 {
+                return Err("MQTT 5 keepalive_secs must be at least 5".into());
+            }
             if self.mqtt5.as_ref().and_then(|value| value.receive_maximum) == Some(0) {
                 return Err("MQTT 5 receive maximum must be greater than zero".to_string());
             }
@@ -96,6 +104,28 @@ impl BrokerProfile {
                 == Some(0)
             {
                 return Err("MQTT 5 maximum packet size must be greater than zero".to_string());
+            }
+        }
+        if let Some(will) = &self.last_will {
+            if will.topic.trim().is_empty() || will.topic.len() > u16::MAX as usize {
+                return Err("last will topic is required and must be <= 65535 bytes".to_string());
+            }
+            if will.payload.len() > u16::MAX as usize {
+                return Err("last will payload must be <= 65535 bytes".to_string());
+            }
+        }
+        if let Some(mqtt5) = &self.mqtt5 {
+            if mqtt5.user_properties.len() > 64 {
+                return Err(
+                    "MQTT 5 connect user properties must contain at most 64 entries".to_string(),
+                );
+            }
+            if mqtt5.user_properties.iter().any(|item| {
+                item.key.len() > u16::MAX as usize || item.value.len() > u16::MAX as usize
+            }) {
+                return Err(
+                    "MQTT 5 user property keys and values must be <= 65535 bytes".to_string(),
+                );
             }
         }
         Ok(())
@@ -138,6 +168,9 @@ pub enum BrokerProtocol {
     Mqtts,
     Ws,
     Wss,
+    // Used by BenchConfig endpoint summaries, never MQTT broker profiles.
+    Http,
+    Https,
 }
 
 impl Default for BrokerProtocol {
@@ -153,6 +186,8 @@ impl BrokerProtocol {
             Self::Mqtts => "mqtts",
             Self::Ws => "ws",
             Self::Wss => "wss",
+            Self::Http => "http",
+            Self::Https => "https",
         }
     }
 
@@ -161,6 +196,8 @@ impl BrokerProtocol {
             "mqtts" => Self::Mqtts,
             "ws" => Self::Ws,
             "wss" => Self::Wss,
+            "http" => Self::Http,
+            "https" => Self::Https,
             _ => Self::Mqtt,
         }
     }
@@ -175,6 +212,8 @@ impl BrokerProtocol {
             Self::Mqtts => 8883,
             Self::Ws => 8083,
             Self::Wss => 8084,
+            Self::Http => 80,
+            Self::Https => 443,
         }
     }
 }
@@ -221,6 +260,8 @@ pub struct Mqtt5Config {
     pub maximum_packet_size: Option<u32>,
     pub topic_alias_maximum: Option<u16>,
     pub request_problem_information: bool,
+    pub request_response_information: bool,
+    pub user_properties: Vec<UserProperty>,
 }
 
 impl Default for Mqtt5Config {
@@ -231,6 +272,64 @@ impl Default for Mqtt5Config {
             maximum_packet_size: None,
             topic_alias_maximum: None,
             request_problem_information: true,
+            request_response_information: false,
+            user_properties: Vec::new(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LastWillConfig {
+    pub topic: String,
+    pub payload: String,
+    pub qos: super::QosLevel,
+    pub retain: bool,
+    pub delay_interval_secs: Option<u32>,
+    pub message_expiry_interval_secs: Option<u32>,
+    pub content_type: Option<String>,
+}
+
+impl Default for LastWillConfig {
+    fn default() -> Self {
+        Self {
+            topic: String::new(),
+            payload: String::new(),
+            qos: super::QosLevel::Qos0,
+            retain: false,
+            delay_interval_secs: None,
+            message_expiry_interval_secs: None,
+            content_type: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct UserProperty {
+    pub key: String,
+    pub value: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broker_profile_accepts_one_way_custom_ca_without_client_certificate() {
+        let profile = BrokerProfile {
+            protocol: BrokerProtocol::Mqtts,
+            tls: Some(TlsConfig {
+                enabled: true,
+                ca_pem: Some(
+                    "-----BEGIN CERTIFICATE-----\ncustom-ca\n-----END CERTIFICATE-----".to_string(),
+                ),
+                client_cert_pem: None,
+                client_key_pem: None,
+                ..TlsConfig::default()
+            }),
+            ..BrokerProfile::default()
+        };
+
+        assert!(profile.validate().is_ok());
     }
 }

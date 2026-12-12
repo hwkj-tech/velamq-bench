@@ -1,5 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RateScope {
+    #[default]
+    PerClient,
+    ClusterTotal,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "shape", rename_all = "snake_case")]
 pub enum LoadShape {
@@ -95,6 +103,7 @@ pub struct LoadStage {
 pub struct LoadProfile {
     pub connect_shape: LoadShape,
     pub message_shape: LoadShape,
+    pub message_rate_scope: RateScope,
     pub total_duration_ms: u64,
 }
 
@@ -103,6 +112,7 @@ impl Default for LoadProfile {
         Self {
             connect_shape: LoadShape::Flat { rate: 100.0 },
             message_shape: LoadShape::Flat { rate: 1.0 },
+            message_rate_scope: RateScope::PerClient,
             total_duration_ms: 60_000,
         }
     }

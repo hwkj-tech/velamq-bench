@@ -14,7 +14,7 @@ export const useRuntimeStore = defineStore('runtime', () => {
 
   async function load() {
     const summary = await api.runtime();
-    activeRunId.value = summary.active_run_id ?? summary.state.run_id ?? null;
+    activeRunId.value = summary.active_run_id ?? null;
     state.value = summary.state;
     if (summary.state.latest?.run_workload_id) {
       lastSnapshotByWorkload[summary.state.latest.run_workload_id] = summary.state.latest;
@@ -27,7 +27,12 @@ export const useRuntimeStore = defineStore('runtime', () => {
     activeRunId.value = runId;
     source.value = new EventSource(`/api/v2/runs/${runId}/events`);
     source.value.addEventListener('run_state', (event) => {
-      state.value = JSON.parse(event.data).run;
+      const run = JSON.parse(event.data).run as RuntimeView;
+      state.value = run;
+      if (['completed', 'failed', 'stopped'].includes(run.status)) {
+        activeRunId.value = null;
+        detach();
+      }
     });
     source.value.addEventListener('workload_metric', (event) => {
       const data = JSON.parse(event.data) as { run_workload_id: string; snapshot: MetricSnapshot };

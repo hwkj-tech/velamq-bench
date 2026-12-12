@@ -4,11 +4,14 @@ import type { EChartsCoreOption } from 'echarts/core';
 import { useI18n } from 'vue-i18n';
 import EChartBase from './EChartBase.vue';
 import { chartDataZoom, chartGrid, chartLegend, chartTooltip, emptyChartGraphic, groupedSnapshots, hasVisibleSignal, lineSeriesBase, shortSeriesName, timeAxis, valueAxis, xOf } from './chart-utils';
-import type { Annotation, MetricSnapshot } from '@/api/types';
+import { useCopy } from '@/composables/useCopy';
+import { measureLabels, workloadName } from '@/components/run/metrics';
+import type { Annotation, MetricSnapshot, RunWorkload } from '@/api/types';
 
 const props = withDefaults(
   defineProps<{
     snapshots: MetricSnapshot[];
+    workloads: RunWorkload[];
     annotations?: Annotation[];
     aggregate?: boolean;
     height?: string;
@@ -17,9 +20,12 @@ const props = withDefaults(
 );
 const chartHeight = computed(() => props.height ?? '320px');
 const { t } = useI18n();
+const { tr } = useCopy();
 
 const option = computed<EChartsCoreOption>(() => {
-  const groups = groupedSnapshots(props.snapshots);
+  const labels = measureLabels(props.workloads, tr);
+  const names = new Map(props.workloads.map((item, i) => [item.id, `${i + 1} · ${shortSeriesName(workloadName(item))}`]));
+  const groups = props.aggregate ? {} : groupedSnapshots(props.snapshots);
   const values = props.snapshots.flatMap((snapshot) => [snapshot.publish_rate, snapshot.receive_rate]);
   const xs = props.snapshots.map(xOf);
   const pointCount = props.snapshots.length;
@@ -27,13 +33,14 @@ const option = computed<EChartsCoreOption>(() => {
     ? [
         {
           ...lineSeriesBase(0, pointCount),
-          name: 'publish/s',
+          lineStyle: { width: 3.5, type: 'dashed' },
+          name: labels.publishRate,
           type: 'line',
           data: props.snapshots.map((snapshot) => [xOf(snapshot), snapshot.publish_rate]),
         },
         {
           ...lineSeriesBase(1, pointCount),
-          name: 'receive/s',
+          name: labels.receiveRate,
           type: 'line',
           data: props.snapshots.map((snapshot) => [xOf(snapshot), snapshot.receive_rate]),
         },
@@ -41,13 +48,13 @@ const option = computed<EChartsCoreOption>(() => {
     : Object.entries(groups).flatMap(([id, points], groupIndex) => [
         {
           ...lineSeriesBase(groupIndex * 2, points.length),
-          name: `${shortSeriesName(id)} pub`,
+          name: `${names.get(id) ?? shortSeriesName(id)} · ${labels.publishRate}`,
           type: 'line',
           data: points.map((snapshot) => [xOf(snapshot), snapshot.publish_rate]),
         },
         {
           ...lineSeriesBase(groupIndex * 2 + 1, points.length),
-          name: `${shortSeriesName(id)} recv`,
+          name: `${names.get(id) ?? shortSeriesName(id)} · ${labels.receiveRate}`,
           type: 'line',
           data: points.map((snapshot) => [xOf(snapshot), snapshot.receive_rate]),
         },
@@ -56,7 +63,6 @@ const option = computed<EChartsCoreOption>(() => {
     animation: true,
     animationDuration: 700,
     animationDurationUpdate: 260,
-    color: ['#24c8ff', '#17e7b5', '#8b7cff', '#ffb63d', '#ff5277', '#4f7cff'],
     tooltip: chartTooltip(),
     legend: chartLegend(),
     grid: chartGrid(),

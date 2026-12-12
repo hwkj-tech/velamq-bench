@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag, for example v0.1.0
+        description: Release tag, for example v0.4.0
         required: true
         type: string
 
@@ -41,7 +41,7 @@ jobs:
         shell: bash
         run: |
           if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Release tag must use semantic versioning, for example v0.1.0" >&2
+            echo "Release tag must use semantic versioning, for example v0.4.0" >&2
             exit 1
           fi
 
@@ -78,27 +78,18 @@ jobs:
       - name: Build musl binaries
         run: cross build --locked --release --target "${{ matrix.target }}" --bins
 
-      - name: Package service and agent archives
+      - name: Package service archive
         shell: bash
         run: |
           service_package="velamq-bench-${RELEASE_TAG}-${{ matrix.label }}"
-          agent_package="velamq-bench-agent-${RELEASE_TAG}-${{ matrix.label }}"
-
-          mkdir -p "dist/${service_package}/web" "dist/${service_package}/docs/deploy" "dist/${agent_package}/docs/deploy"
+          mkdir -p "dist/${service_package}/web" "dist/${service_package}/docs"
           cp "target/${{ matrix.target }}/release/velamq-bench" "dist/${service_package}/"
           cp "target/${{ matrix.target }}/release/velamq-connbench" "dist/${service_package}/"
           cp -R web/dist "dist/${service_package}/web/dist"
-          cp README.md CHANGELOG.md "dist/${service_package}/"
-          cp docs/api.md docs/distributed-benchmark-plan.md docs/bench-agent-deployment.md "dist/${service_package}/docs/"
-          cp docs/deploy/velamq-bench-agent.service "dist/${service_package}/docs/deploy/"
-
-          cp "target/${{ matrix.target }}/release/velamq-bench-agent" "dist/${agent_package}/"
-          cp README.md CHANGELOG.md "dist/${agent_package}/"
-          cp docs/api.md docs/distributed-benchmark-plan.md docs/bench-agent-deployment.md "dist/${agent_package}/docs/"
-          cp docs/deploy/velamq-bench-agent.service "dist/${agent_package}/docs/deploy/"
+          cp README.md README.en.md CHANGELOG.md "dist/${service_package}/"
+          cp docs/api.md "dist/${service_package}/docs/"
 
           tar -C dist -czf "dist/${service_package}.tar.gz" "${service_package}"
-          tar -C dist -czf "dist/${agent_package}.tar.gz" "${agent_package}"
 
       - name: Upload release archive
         uses: actions/upload-artifact@v7
@@ -128,7 +119,7 @@ jobs:
         shell: bash
         run: |
           if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Release tag must use semantic versioning, for example v0.1.0" >&2
+            echo "Release tag must use semantic versioning, for example v0.4.0" >&2
             exit 1
           fi
 
@@ -165,27 +156,18 @@ jobs:
       - name: Build macOS binaries
         run: cargo build --locked --release --target "${{ matrix.target }}" --bins
 
-      - name: Package service and agent archives
+      - name: Package service archive
         shell: bash
         run: |
           service_package="velamq-bench-${RELEASE_TAG}-${{ matrix.label }}"
-          agent_package="velamq-bench-agent-${RELEASE_TAG}-${{ matrix.label }}"
-
-          mkdir -p "dist/${service_package}/web" "dist/${service_package}/docs/deploy" "dist/${agent_package}/docs/deploy"
+          mkdir -p "dist/${service_package}/web" "dist/${service_package}/docs"
           cp "target/${{ matrix.target }}/release/velamq-bench" "dist/${service_package}/"
           cp "target/${{ matrix.target }}/release/velamq-connbench" "dist/${service_package}/"
           cp -R web/dist "dist/${service_package}/web/dist"
-          cp README.md CHANGELOG.md "dist/${service_package}/"
-          cp docs/api.md docs/distributed-benchmark-plan.md docs/bench-agent-deployment.md "dist/${service_package}/docs/"
-          cp docs/deploy/velamq-bench-agent.service "dist/${service_package}/docs/deploy/"
-
-          cp "target/${{ matrix.target }}/release/velamq-bench-agent" "dist/${agent_package}/"
-          cp README.md CHANGELOG.md "dist/${agent_package}/"
-          cp docs/api.md docs/distributed-benchmark-plan.md docs/bench-agent-deployment.md "dist/${agent_package}/docs/"
-          cp docs/deploy/velamq-bench-agent.service "dist/${agent_package}/docs/deploy/"
+          cp README.md README.en.md CHANGELOG.md "dist/${service_package}/"
+          cp docs/api.md "dist/${service_package}/docs/"
 
           tar -C dist -czf "dist/${service_package}.tar.gz" "${service_package}"
-          tar -C dist -czf "dist/${agent_package}.tar.gz" "${agent_package}"
 
       - name: Upload release archive
         uses: actions/upload-artifact@v7
@@ -205,7 +187,7 @@ jobs:
         shell: pwsh
         run: |
           if ($env:RELEASE_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') {
-            throw 'Release tag must use semantic versioning, for example v0.1.0'
+            throw 'Release tag must use semantic versioning, for example v0.4.0'
           }
 
       - name: Check out source
@@ -241,28 +223,18 @@ jobs:
       - name: Build Windows binaries
         run: cargo build --locked --release --target x86_64-pc-windows-msvc --bins
 
-      - name: Package service and agent archives
+      - name: Package service archive
         shell: pwsh
         run: |
           $servicePackage = "velamq-bench-$env:RELEASE_TAG-windows-x86_64"
-          $agentPackage = "velamq-bench-agent-$env:RELEASE_TAG-windows-x86_64"
-
-          New-Item -ItemType Directory -Force -Path "dist/$servicePackage/web", "dist/$servicePackage/docs/deploy" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist/$servicePackage/web", "dist/$servicePackage/docs" | Out-Null
           Copy-Item "target/x86_64-pc-windows-msvc/release/velamq-bench.exe" "dist/$servicePackage/"
           Copy-Item "target/x86_64-pc-windows-msvc/release/velamq-connbench.exe" "dist/$servicePackage/"
           Copy-Item -Recurse "web/dist" "dist/$servicePackage/web/dist"
-          Copy-Item README.md, CHANGELOG.md "dist/$servicePackage/"
-          Copy-Item docs/api.md, docs/distributed-benchmark-plan.md, docs/bench-agent-deployment.md "dist/$servicePackage/docs/"
-          Copy-Item docs/deploy/velamq-bench-agent.service "dist/$servicePackage/docs/deploy/"
-
-          New-Item -ItemType Directory -Force -Path "dist/$agentPackage/docs/deploy" | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/velamq-bench-agent.exe" "dist/$agentPackage/"
-          Copy-Item README.md, CHANGELOG.md "dist/$agentPackage/"
-          Copy-Item docs/api.md, docs/distributed-benchmark-plan.md, docs/bench-agent-deployment.md "dist/$agentPackage/docs/"
-          Copy-Item docs/deploy/velamq-bench-agent.service "dist/$agentPackage/docs/deploy/"
+          Copy-Item README.md, README.en.md, CHANGELOG.md "dist/$servicePackage/"
+          Copy-Item docs/api.md "dist/$servicePackage/docs/"
 
           Compress-Archive -Path "dist/$servicePackage" -DestinationPath "dist/$servicePackage.zip"
-          Compress-Archive -Path "dist/$agentPackage" -DestinationPath "dist/$agentPackage.zip"
 
       - name: Upload release archive
         uses: actions/upload-artifact@v7
@@ -302,6 +274,7 @@ jobs:
             gh release create "${RELEASE_TAG}" \
               --verify-tag \
               --title "VelaMQ Bench ${RELEASE_TAG}" \
+              --notes "[User manual](https://www.velamq.com/#docs/velamq-bench/overview) · [Changes and upgrade notes](https://github.com/${GH_REPO}/blob/${RELEASE_TAG}/README.md)" \
               --generate-notes
           fi
           gh release upload "${RELEASE_TAG}" release-assets/* --clobber

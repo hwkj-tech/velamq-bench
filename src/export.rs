@@ -1,6 +1,7 @@
 use anyhow::Context;
 
-use crate::model::{BenchReport, MetricSnapshot};
+use crate::model::{BenchReport, RunStats};
+use crate::storage::summary::chart_samples;
 
 const WIDTH: f64 = 1200.0;
 const HEIGHT: f64 = 1600.0;
@@ -149,7 +150,28 @@ impl ExportText {
 
 pub fn report_to_svg(report: &BenchReport, lang: &str) -> String {
     let lang = ExportLang::parse(lang);
-    let text = ExportText::for_lang(lang);
+    let mut text = ExportText::for_lang(lang);
+    if matches!(report.run.mode.as_str(), "http" | "websocket" | "mixed") {
+        let zh = lang == ExportLang::Zh;
+        text.max_conn = if zh { "峰值并发" } else { "Peak clients" };
+        text.published = if zh { "发送总数" } else { "Sent" };
+        text.received = if zh { "接收总数" } else { "Received" };
+        text.avg_pub_rate = if zh { "平均发送/秒" } else { "Avg sent/s" };
+        text.max_pub_rate = if zh {
+            "峰值发送/秒"
+        } else {
+            "Peak sent/s"
+        };
+        text.publish = if zh { "发送" } else { "Sent" };
+        text.broker = if zh { "目标" } else { "Target" };
+        text.topic = if zh { "操作" } else { "Operation" };
+        if report.run.mode == "http" {
+            text.published = if zh { "请求总数" } else { "Requests" };
+            text.received = if zh { "成功响应" } else { "Successful" };
+            text.publish = if zh { "请求" } else { "Requests" };
+            text.receive = if zh { "成功响应" } else { "Successful" };
+        }
+    }
     let specimen_name = report
         .run
         .specimen
@@ -268,6 +290,7 @@ pub fn report_to_svg(report: &BenchReport, lang: &str) -> String {
     ];
     svg.push_str(&summary_cards(&cards, 64.0, 230.0));
 
+    let samples = chart_samples(&report.snapshots);
     svg.push_str(&chart_svg(
         text.throughput,
         64.0,
@@ -275,8 +298,8 @@ pub fn report_to_svg(report: &BenchReport, lang: &str) -> String {
         1072.0,
         300.0,
         &[
-            ChartSeries::from_snapshots(text.publish, "#2f6fed", report, |s| s.publish_rate),
-            ChartSeries::from_snapshots(text.receive, "#16845b", report, |s| s.receive_rate),
+            ChartSeries::from_snapshots(text.publish, "#2f6fed", &samples, |s| s.max_publish_rate),
+            ChartSeries::from_snapshots(text.receive, "#16845b", &samples, |s| s.max_receive_rate),
         ],
         AxisFormat::Rate,
         text.samples,
@@ -290,32 +313,60 @@ pub fn report_to_svg(report: &BenchReport, lang: &str) -> String {
         1072.0,
         320.0,
         &[
-            ChartSeries::from_snapshots(text.avg, "#d97706", report, |s| s.latency_avg_ms),
-            ChartSeries::from_snapshots(text.latency_p95, "#0ea5e9", report, |s| s.latency_p95_ms),
-            ChartSeries::from_snapshots(text.latency_p99, "#ef4444", report, |s| s.latency_p99_ms),
-            ChartSeries::from_snapshots(text.max, "#7c3aed", report, |s| s.latency_max_ms),
+            ChartSeries::from_snapshots(text.avg, "#d97706", &samples, |s| s.latency_avg_ms),
+            ChartSeries::from_snapshots(text.latency_p95, "#0ea5e9", &samples, |s| {
+                s.latency_p95_ms
+            }),
+            ChartSeries::from_snapshots(text.latency_p99, "#ef4444", &samples, |s| {
+                s.latency_p99_ms
+            }),
+            ChartSeries::from_snapshots(text.max, "#7c3aed", &samples, |s| s.latency_max_ms),
         ],
         AxisFormat::Millis,
         text.samples,
         lang,
     ));
 
+    let target = if report.run.mode == "mixed" {
+        mode_label("mixed", lang)
+    } else if report.snapshots.first().is_some_and(|first| {
+        report
+            .snapshots
+            .iter()
+            .any(|s| s.run_workload_id != first.run_workload_id)
+    }) {
+        if lang == ExportLang::Zh {
+            "多个负载".into()
+        } else {
+            "Multiple workloads".into()
+        }
+    } else if report.run.config.host.is_empty() {
+        format!(
+            "{}: {} · {}: {}",
+            text.clients, report.run.config.clients, text.topic, report.run.config.topic
+        )
+    } else {
+        format!(
+            "{}: {}:{} · {}: {} · {}: {}",
+            text.broker,
+            report.run.config.host,
+            report.run.config.port,
+            text.clients,
+            report.run.config.clients,
+            text.topic,
+            report.run.config.topic
+        )
+    };
     svg.push_str(&format!(
         r#"<g class="font">
 <text x="64" y="1484" class="muted" font-size="16">{generated}. {watermark_label}: {watermark}</text>
-<text x="64" y="1512" class="muted" font-size="16">{broker_label}: {host}:{port} · {clients_label}: {clients} · {topic_label}: {topic}</text>
+<text x="64" y="1512" class="muted" font-size="16">{target}</text>
 </g>
 </svg>"#,
         generated = escape_xml(text.generated),
         watermark_label = escape_xml(text.watermark),
         watermark = escape_xml(WATERMARK),
-        broker_label = escape_xml(text.broker),
-        host = escape_xml(&report.run.config.host),
-        port = report.run.config.port,
-        clients_label = escape_xml(text.clients),
-        clients = report.run.config.clients,
-        topic_label = escape_xml(text.topic),
-        topic = escape_xml(&report.run.config.topic)
+        target = escape_xml(&target)
     ));
 
     svg
@@ -354,17 +405,16 @@ impl ChartSeries {
     fn from_snapshots(
         label: &'static str,
         color: &'static str,
-        report: &BenchReport,
-        mapper: impl Fn(&MetricSnapshot) -> f64,
+        samples: &[RunStats],
+        mapper: impl Fn(&RunStats) -> f64,
     ) -> Self {
         Self {
             label,
             color,
-            points: report
-                .snapshots
+            points: samples
                 .iter()
                 .map(|snapshot| ChartPoint {
-                    elapsed_secs: snapshot.elapsed_ms as f64 / 1000.0,
+                    elapsed_secs: snapshot.duration_ms as f64 / 1000.0,
                     value: mapper(snapshot),
                 })
                 .collect(),
@@ -659,6 +709,10 @@ fn format_duration(ms: u64, lang: ExportLang) -> String {
 
 fn mode_label(mode: &str, lang: ExportLang) -> String {
     match (lang, mode) {
+        (_, "http") => "HTTP".to_string(),
+        (_, "websocket") => "WebSocket".to_string(),
+        (ExportLang::Zh, "mixed") => "混合协议".to_string(),
+        (_, "mixed") => "Mixed protocols".to_string(),
         (ExportLang::Zh, "conn") => "连接".to_string(),
         (ExportLang::Zh, "sub") => "订阅".to_string(),
         (ExportLang::Zh, "pub") => "发布".to_string(),

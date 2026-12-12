@@ -1,13 +1,19 @@
 import type { Annotation, MetricSnapshot } from '@/api/types';
 
-export const chartColors = ['#24c8ff', '#17e7b5', '#8b7cff', '#ffb63d', '#ff5277', '#4f7cff', '#7be7ff'];
+import { useUIStore } from '@/stores/ui';
+
+export function chartInk() {
+  return useUIStore().isDark ? '#b0bdd3' : '#63718a';
+}
+
+export const chartColors = ['#7061ea', '#12a38e', '#ee9148', '#4183ed', '#d65484', '#8899ad', '#ec5e58'];
 
 export function xOf(snapshot: MetricSnapshot) {
   return snapshot.elapsed_ms / 1000;
 }
 
-export function chartGrid(top = 24, bottom = 60) {
-  return { left: 42, right: 18, top, bottom, containLabel: true };
+export function chartGrid(top = 27, bottom = 51) {
+  return { left: 10, right: 30, top, bottom, containLabel: true };
 }
 
 export function chartLegend() {
@@ -20,10 +26,10 @@ export function chartLegend() {
     itemWidth: 8,
     itemHeight: 8,
     itemGap: 18,
-    textStyle: { color: '#89aabd', fontWeight: 700, fontSize: 12 },
-    pageIconColor: '#24c8ff',
+    textStyle: { color: chartInk(), fontWeight: 500, fontSize: 12 },
+    pageIconColor: '#7061ea',
     pageIconInactiveColor: '#355064',
-    pageTextStyle: { color: '#7897aa' },
+    pageTextStyle: { color: chartInk() },
   };
 }
 
@@ -32,12 +38,12 @@ export function chartTooltip() {
     trigger: 'axis',
     confine: true,
     formatter: formatTooltip,
-    backgroundColor: 'rgba(3, 14, 25, 0.96)',
-    borderColor: 'rgba(50, 184, 255, 0.45)',
+    backgroundColor: 'rgba(28,34,54,.94)',
+    borderColor: 'transparent',
     borderWidth: 1,
     textStyle: { color: '#e9f7ff' },
-    axisPointer: { type: 'cross', lineStyle: { color: 'rgba(50,184,255,.65)', width: 1, type: 'dashed' } },
-    extraCssText: 'box-shadow: 0 20px 54px rgba(0,0,0,.55), 0 0 24px rgba(36,200,255,.10); border-radius: 10px; backdrop-filter: blur(14px);',
+    axisPointer: { type: 'cross', lineStyle: { color: 'rgba(121,129,160,.65)', width: 1, type: 'dashed' } },
+    extraCssText: 'box-shadow: 0 5px 20px rgba(25,30,60,.12); border-radius: 8px;',
   };
 }
 
@@ -50,12 +56,13 @@ export function timeAxis(values: number[] = []) {
     nameGap: 10,
     min: 0,
     max,
-    minInterval: max <= 10 ? 1 : undefined,
+    minInterval: max >= 5 ? 1 : undefined,
     splitNumber: max <= 10 ? 5 : 6,
-    axisLabel: { color: '#6f93a8', margin: 10, formatter: formatAxisNumber },
-    axisLine: { lineStyle: { color: 'rgba(70,151,187,.35)' } },
+    nameTextStyle: { color: chartInk(), fontWeight: 550 },
+    axisLabel: { color: chartInk(), margin: 10, formatter: formatAxisNumber },
+    axisLine: { lineStyle: { color: 'rgba(128,140,166,.25)' } },
     axisTick: { show: false },
-    splitLine: { lineStyle: { color: 'rgba(74,151,184,.12)', type: 'dashed' } },
+    splitLine: { lineStyle: { color: 'rgba(128,140,166,.16)', type: 'dashed' } },
   };
 }
 
@@ -67,10 +74,11 @@ export function valueAxis(values: number[], name?: string, zeroMax = 1) {
     min: 0,
     max,
     splitNumber: 4,
-    axisLabel: { color: '#6f93a8', margin: 8, formatter: formatAxisNumber },
-    axisLine: { lineStyle: { color: 'rgba(70,151,187,.35)' } },
+    nameTextStyle: { color: chartInk(), fontWeight: 550 },
+    axisLabel: { color: chartInk(), margin: 8, formatter: formatAxisNumber },
+    axisLine: { lineStyle: { color: 'rgba(128,140,166,.25)' } },
     axisTick: { show: false },
-    splitLine: { lineStyle: { color: 'rgba(74,151,184,.12)', type: 'dashed' } },
+    splitLine: { lineStyle: { color: 'rgba(128,140,166,.16)', type: 'dashed' } },
   };
 }
 
@@ -81,12 +89,13 @@ export function chartDataZoom() {
 export function lineSeriesBase(index: number, pointCount = 0) {
   const color = chartColors[index % chartColors.length];
   return {
-    smooth: true,
-    showSymbol: pointCount > 0 && pointCount <= 24,
+    smooth: false,
+    sampling: 'lttb',
+    showSymbol: pointCount > 0 && pointCount <= 8,
     symbol: 'circle',
-    symbolSize: 7,
-    lineStyle: { width: 2.6, cap: 'round', join: 'round', color, shadowColor: color, shadowBlur: 10 },
-    itemStyle: { color, borderColor: '#dff9ff', borderWidth: 1, shadowColor: color, shadowBlur: 12 },
+    symbolSize: 5,
+    lineStyle: { width: 2.2, cap: 'round', join: 'round', color },
+    itemStyle: { color, borderColor: '#ffffff', borderWidth: 1 },
     areaStyle: {
       opacity: 1,
       color: {
@@ -96,7 +105,7 @@ export function lineSeriesBase(index: number, pointCount = 0) {
         x2: 0,
         y2: 1,
         colorStops: [
-          { offset: 0, color: `${color}33` },
+          { offset: 0, color: `${color}21` },
           { offset: 1, color: `${color}00` },
         ],
       },
@@ -107,7 +116,7 @@ export function lineSeriesBase(index: number, pointCount = 0) {
 }
 
 export function niceMax(values: number[], zeroMax = 1) {
-  const raw = Math.max(...values.filter(Number.isFinite), 0);
+  const raw = values.reduce((max, item) => Number.isFinite(item) ? Math.max(max, item) : max, 0);
   if (raw <= 0) return zeroMax;
   const pow = 10 ** Math.floor(Math.log10(raw));
   const scaled = raw / pow;
@@ -116,10 +125,10 @@ export function niceMax(values: number[], zeroMax = 1) {
 }
 
 export function niceTimeMax(values: number[]) {
-  const raw = Math.max(...values.filter(Number.isFinite), 0);
-  if (raw <= 10) return 10;
-  if (raw <= 60) return 60;
-  return niceMax(values);
+  const raw = values.reduce((max, item) => Number.isFinite(item) ? Math.max(max, item) : max, 0);
+  if (raw <= 1) return 1;
+  const unit = raw <= 10 ? 1 : raw <= 60 ? 5 : raw <= 600 ? 30 : 60;
+  return Math.ceil(raw / unit) * unit;
 }
 
 export function hasVisibleSignal(values: number[]) {
@@ -135,18 +144,18 @@ export function emptyChartGraphic(show: boolean, text = '暂无指标数据') {
     silent: true,
     style: {
       text,
-      fill: '#6f93a8',
+      fill: chartInk(),
       fontSize: 14,
-      fontWeight: 700,
+      fontWeight: 500,
     },
   };
 }
 
 function formatAxisNumber(value: number) {
-  if (Math.abs(value) >= 1000) return `${Math.round(value / 1000)}k`;
+  if (Math.abs(value) >= 1000) return `${Number((value / 1000).toFixed(2))}k`;
   if (Math.abs(value) >= 10 || Number.isInteger(value)) return String(Math.round(value));
   if (Math.abs(value) >= 1) return value.toFixed(1);
-  return value.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+  return String(Number(value.toPrecision(3)));
 }
 
 function formatMetricNumber(value: unknown) {
@@ -213,7 +222,7 @@ export function colorByCategory(category: string) {
 export function groupedSnapshots(snapshots: MetricSnapshot[]) {
   return snapshots.reduce<Record<string, MetricSnapshot[]>>((groups, snapshot) => {
     const key = snapshot.run_workload_id ?? 'aggregate';
-    groups[key] = [...(groups[key] ?? []), snapshot];
+    (groups[key] ??= []).push(snapshot);
     return groups;
   }, {});
 }

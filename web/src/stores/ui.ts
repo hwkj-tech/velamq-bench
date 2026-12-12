@@ -5,7 +5,7 @@ export type ThemeChoice = 'system' | 'light' | 'dark';
 
 function readTheme(): ThemeChoice {
   const value = localStorage.getItem('velamq.theme');
-  return value === 'light' || value === 'dark' || value === 'system' ? value : 'dark';
+  return value === 'light' || value === 'dark' || value === 'system' ? value : 'light';
 }
 
 export const useUIStore = defineStore('ui', () => {

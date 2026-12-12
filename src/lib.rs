@@ -1,5 +1,4 @@
 pub mod bench;
-pub mod cluster;
 pub mod export;
 pub mod model;
 pub mod runtime;

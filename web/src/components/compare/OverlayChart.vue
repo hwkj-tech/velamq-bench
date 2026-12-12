@@ -26,9 +26,9 @@ const option = computed<EChartsCoreOption>(() => {
     dataZoom: chartDataZoom(),
     series: props.items.map((item, index) => ({
       ...lineSeriesBase(index, item.snapshots.length),
-      name: item.run.name,
+      name: `${index+1} · ${item.run.name}`,
       type: 'line',
-      data: item.snapshots.map((snapshot) => [snapshot.elapsed_ms / 1000, Number(snapshot[props.metric] ?? 0)]),
+      data: item.snapshots.map((snapshot) => [snapshot.elapsed_ms / 1000, snapshot[props.metric] || (props.metric.startsWith('latency_') ? null : 0)]),
     })),
   };
 });

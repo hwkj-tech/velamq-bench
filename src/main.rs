@@ -34,14 +34,11 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::FileOptions};
 
 use velamq_bench::{
     bench::BenchManager,
-    cluster::{AGENT_PROTOCOL_VERSION, ClusterManager},
     export::{report_to_pdf, report_to_svg},
     model::{
-        AgentHeartbeat, AgentLogBatch, AgentMetricBatch, AgentNodeUpdate, AgentRegistration,
-        AgentTaskAck, AgentTaskComplete, AgentTaskControl, AgentTaskCreate, Annotation, ApiError,
-        BenchEvent, BenchReport, BrokerProfile, DistributedMetrics, DistributedRunCreate,
-        MetricSnapshot, PayloadProfile, Scenario, ScenarioStage, SpecimenUpdate, StartBenchRequest,
-        TemplateDraft, Workload, normalize_websocket_path,
+        Annotation, ApiError, BenchEvent, BenchReport, BrokerProfile, PayloadProfile, Scenario,
+        ScenarioStage, SpecimenUpdate, StartBenchRequest, TemplateDraft, Workload,
+        normalize_websocket_path,
     },
     runtime::sse::RunEvent,
     storage::Storage,
@@ -50,18 +47,11 @@ use velamq_bench::{
 #[derive(Clone)]
 struct AppState {
     manager: Arc<BenchManager>,
-    cluster: Arc<ClusterManager>,
 }
 
 impl FromRef<AppState> for Arc<BenchManager> {
     fn from_ref(state: &AppState) -> Self {
         Arc::clone(&state.manager)
-    }
-}
-
-impl FromRef<AppState> for Arc<ClusterManager> {
-    fn from_ref(state: &AppState) -> Self {
-        Arc::clone(&state.cluster)
     }
 }
 
@@ -76,9 +66,8 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| runtime_root.join("data"))
         .join("velamq-bench.sqlite3");
     let storage = Storage::new(data_path).await?;
-    let manager = BenchManager::new(storage.clone());
-    let cluster = ClusterManager::new(storage);
-    let app_state = AppState { manager, cluster };
+    let manager = BenchManager::new(storage);
+    let app_state = AppState { manager };
 
     let packaged_web_root = runtime_root.join("web");
     let web_root = std::env::var_os("VELAMQ_WEB_ROOT")
@@ -123,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
 
     let app = Router::new()
         .merge(legacy_routes)
+        .route("/api/v2/health", get(health).post(health))
         .route(
             "/api/v2/broker-profiles",
             get(v2_brokers).post(v2_broker_create),
@@ -136,56 +126,6 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/api/v2/broker-profiles/{id}/test-connection",
             post(v2_broker_test_connection),
-        )
-        .route("/api/v2/agents", get(v2_agents))
-        .route("/api/v2/agents/register", post(v2_agent_register))
-        .route(
-            "/api/v2/agents/{id}",
-            get(v2_agent_get)
-                .patch(v2_agent_update)
-                .delete(v2_agent_delete),
-        )
-        .route("/api/v2/agents/{id}/heartbeat", post(v2_agent_heartbeat))
-        .route("/api/v2/agents/{id}/tasks/next", get(v2_agent_next_task))
-        .route(
-            "/api/v2/agent-tasks",
-            get(v2_agent_tasks).post(v2_agent_task_create),
-        )
-        .route("/api/v2/agent-tasks/{id}", get(v2_agent_task_get))
-        .route("/api/v2/agent-tasks/{id}/ack", post(v2_agent_task_ack))
-        .route(
-            "/api/v2/agent-tasks/{id}/metrics",
-            post(v2_agent_task_metrics),
-        )
-        .route(
-            "/api/v2/agent-tasks/{id}/logs",
-            get(v2_agent_task_logs).post(v2_agent_task_log_upload),
-        )
-        .route(
-            "/api/v2/agent-tasks/{id}/complete",
-            post(v2_agent_task_complete),
-        )
-        .route(
-            "/api/v2/agent-tasks/{id}/control",
-            get(v2_agent_task_control),
-        )
-        .route("/api/v2/agent-tasks/{id}/stop", post(v2_agent_task_stop))
-        .route(
-            "/api/v2/distributed-runs",
-            get(v2_distributed_runs).post(v2_distributed_run_create),
-        )
-        .route("/api/v2/distributed-runs/{id}", get(v2_distributed_run_get))
-        .route(
-            "/api/v2/distributed-runs/{id}/stop",
-            post(v2_distributed_run_stop),
-        )
-        .route(
-            "/api/v2/distributed-runs/{id}/metrics",
-            get(v2_distributed_run_metrics),
-        )
-        .route(
-            "/api/v2/distributed-runs/{id}/report.csv",
-            get(v2_distributed_run_report_csv),
         )
         .route(
             "/api/v2/payload-profiles",
@@ -232,7 +172,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v2/runtime/state", get(v2_runtime_state))
         .route("/api/v2/templates", get(v2_templates))
         .route("/api/v2/bundles/export", post(v2_bundle_export))
-        .route("/api/v2/bundles/import", post(v2_bundle_import))
+        .route(
+            "/api/v2/bundles/import",
+            post(v2_bundle_import).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/api/{*path}", any(api_not_found))
         .fallback_service(static_files)
         .with_state(app_state);
@@ -244,6 +187,11 @@ async fn main() -> anyhow::Result<()> {
     info!("velamq-bench listening on http://{addr}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+// A lightweight local target for trying the HTTP presets without an external service.
+async fn health() -> Json<serde_json::Value> {
+    Json(json!({"status": "ok"}))
 }
 
 fn runtime_root() -> PathBuf {
@@ -577,466 +525,6 @@ async fn v2_brokers(State(manager): State<Arc<BenchManager>>) -> impl IntoRespon
     }
 }
 
-async fn v2_agents(State(cluster): State<Arc<ClusterManager>>) -> impl IntoResponse {
-    match cluster.nodes().await {
-        Ok(nodes) => (StatusCode::OK, Json(nodes)).into_response(),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to list agent nodes: {err:#}"),
-        ),
-    }
-}
-
-async fn v2_agent_get(
-    State(cluster): State<Arc<ClusterManager>>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    match cluster.node(&id).await {
-        Ok(Some(node)) => (StatusCode::OK, Json(node)).into_response(),
-        Ok(None) => api_error(StatusCode::NOT_FOUND, "agent node not found".to_string()),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to load agent node: {err:#}"),
-        ),
-    }
-}
-
-async fn v2_agent_register(
-    State(cluster): State<Arc<ClusterManager>>,
-    headers: HeaderMap,
-    Json(registration): Json<AgentRegistration>,
-) -> impl IntoResponse {
-    if !cluster.registration_enabled() {
-        return api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "agent registration is disabled; configure VELAMQ_BENCH_AGENT_BOOTSTRAP_TOKEN"
-                .to_string(),
-        );
-    }
-    let Some(token) = bearer_token(&headers) else {
-        return api_error(StatusCode::UNAUTHORIZED, "missing bearer token".to_string());
-    };
-    match cluster.register(token, registration).await {
-        Ok(response) => (StatusCode::CREATED, Json(response)).into_response(),
-        Err(err) if err.to_string().contains("bootstrap token") => {
-            api_error(StatusCode::UNAUTHORIZED, err.to_string())
-        }
-        Err(err) => api_error(StatusCode::BAD_REQUEST, err.to_string()),
-    }
-}
-
-async fn v2_agent_heartbeat(
-    State(cluster): State<Arc<ClusterManager>>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    Json(heartbeat): Json<AgentHeartbeat>,
-) -> impl IntoResponse {
-    if !agent_protocol_supported(&headers) {
-        return api_error(
-            StatusCode::UPGRADE_REQUIRED,
-            format!("unsupported agent protocol; expected {AGENT_PROTOCOL_VERSION}"),
-        );
-    }
-    let Some(token) = bearer_token(&headers) else {
-        return api_error(StatusCode::UNAUTHORIZED, "missing agent token".to_string());
-    };
-    if let Err(err) = cluster.authenticate(&id, token).await {
-        return api_error(StatusCode::UNAUTHORIZED, err.to_string());
-    }
-    match cluster.heartbeat(&id, heartbeat).await {
-        Ok(Some(node)) => (StatusCode::OK, Json(node)).into_response(),
-        Ok(None) => api_error(StatusCode::NOT_FOUND, "agent node not found".to_string()),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to record agent heartbeat: {err:#}"),
-        ),
-    }
-}
-
-async fn v2_agent_update(
-    State(cluster): State<Arc<ClusterManager>>,
-    Path(id): Path<String>,
-    Json(update): Json<AgentNodeUpdate>,
-) -> impl IntoResponse {
-    match cluster.update_node(&id, update).await {
-        Ok(Some(node)) => (StatusCode::OK, Json(node)).into_response(),
-        Ok(None) => api_error(StatusCode::NOT_FOUND, "agent node not found".to_string()),
-        Err(err) => api_error(StatusCode::BAD_REQUEST, err.to_string()),
-    }
-}
-
-async fn v2_agent_delete(
-    State(cluster): State<Arc<ClusterManager>>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    match cluster.delete_node(&id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => api_error(StatusCode::NOT_FOUND, "agent node not found".to_string()),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to delete agent node: {err:#}"),
-        ),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct AgentTaskQuery {
-    node_id: Option<String>,
-}
-
-async fn v2_agent_tasks(
-    State(cluster): State<Arc<ClusterManager>>,
-    Query(query): Query<AgentTaskQuery>,
-) -> impl IntoResponse {
-    match cluster.tasks(query.node_id).await {
-        Ok(tasks) => (StatusCode::OK, Json(tasks)).into_response(),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to list agent tasks: {err:#}"),
-        ),
-    }
-}
-
-async fn v2_agent_task_create(
-    State(cluster): State<Arc<ClusterManager>>,
-    Json(request): Json<AgentTaskCreate>,
-) -> impl IntoResponse {
-    match cluster.create_task(request).await {
-        Ok(task) => (StatusCode::CREATED, Json(task)).into_response(),
-        Err(err) => api_error(StatusCode::BAD_REQUEST, err.to_string()),
-    }
-}
-
-async fn v2_agent_task_get(
-    State(cluster): State<Arc<ClusterManager>>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    match cluster.task(&id).await {
-        Ok(Some(task)) => (StatusCode::OK, Json(task)).into_response(),
-        Ok(None) => api_error(StatusCode::NOT_FOUND, "agent task not found".to_string()),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to load agent task: {err:#}"),
-        ),
-    }
-}
-
-async fn v2_agent_next_task(
-    State(cluster): State<Arc<ClusterManager>>,
-    Path(node_id): Path<String>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if let Err(response) = authenticate_agent_headers(&cluster, &node_id, &headers).await {
-        return response;
-    }
-    match cluster.lease_next_task(&node_id).await {
-        Ok(Some(lease)) => (StatusCode::OK, Json(lease)).into_response(),
-        Ok(None) => StatusCode::NO_CONTENT.into_response(),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to lease agent task: {err:#}"),
-        ),
-    }
-}
-
-async fn v2_agent_task_ack(
-    State(cluster): State<Arc<ClusterManager>>,
-    Path(task_id): Path<String>,
-    headers: HeaderMap,
-    Json(ack): Json<AgentTaskAck>,
-) -> impl IntoResponse {
-    let Some(node_id) = agent_node_id(&headers) else {
-        return api_error(
-            StatusCode::UNAUTHORIZED,
-            "missing agent node id".to_string(),
-        );
-    };
-    if let Err(response) = authenticate_agent_headers(&cluster, node_id, &headers).await {
-        return response;
-    }
-    match cluster.ack_task(&task_id, node_id, &ack.lease_id).await {
-        Ok(Some(task)) => (StatusCode::OK, Json(task)).into_response(),
-        Ok(None) => api_error(
-            StatusCode::CONFLICT,
-            "agent task lease is invalid or expired".to_string(),
-        ),
-        Err(err) => api_error(StatusCode::BAD_REQUEST, err.to_string()),
-    }
-}
-
-async fn v2_agent_task_complete(
-    State(cluster): State<Arc<ClusterManager>>,
-    Path(task_id): Path<String>,
-    headers: HeaderMap,
-    Json(complete): Json<AgentTaskComplete>,
-) -> impl IntoResponse {
-    let Some(node_id) = agent_node_id(&headers) else {
-        return api_error(
-            StatusCode::UNAUTHORIZED,
-            "missing agent node id".to_string(),
-        );
-    };
-    if let Err(response) = authenticate_agent_headers(&cluster, node_id, &headers).await {
-        return response;
-    }
-    match cluster.complete_task(&task_id, node_id, complete).await {
-        Ok(Some(task)) => (StatusCode::OK, Json(task)).into_response(),
-        Ok(None) => api_error(
-            StatusCode::CONFLICT,
-            "agent task is not running or its lease expired".to_string(),
-        ),
-        Err(err) => api_error(StatusCode::BAD_REQUEST, err.to_string()),
-    }
-}
-
-async fn v2_agent_task_metrics(
-    State(cluster): State<Arc<ClusterManager>>,
-    Path(task_id): Path<String>,
-    headers: HeaderMap,
-    Json(batch): Json<AgentMetricBatch>,
-) -> impl IntoResponse {
-    let Some(node_id) = agent_node_id(&headers) else {
-        return api_error(
-            StatusCode::UNAUTHORIZED,
-            "missing agent node id".to_string(),
-        );
-    };
-    if let Err(response) = authenticate_agent_headers(&cluster, node_id, &headers).await {
-        return response;
-    }
-    match cluster.upload_metrics(&task_id, node_id, batch).await {
-        Ok(inserted) => {
-            (StatusCode::ACCEPTED, Json(json!({ "inserted": inserted }))).into_response()
-        }
-        Err(err) => api_error(StatusCode::CONFLICT, err.to_string()),
-    }
-}
-
-async fn v2_agent_task_log_upload(
-    State(cluster): State<Arc<ClusterManager>>,
-    Path(task_id): Path<String>,
-    headers: HeaderMap,
-    Json(batch): Json<AgentLogBatch>,
-) -> impl IntoResponse {
-    let Some(node_id) = agent_node_id(&headers) else {
-        return api_error(
-            StatusCode::UNAUTHORIZED,
-            "missing agent node id".to_string(),
-        );
-    };
-    if let Err(response) = authenticate_agent_headers(&cluster, node_id, &headers).await {
-        return response;
-    }
-    match cluster.upload_logs(&task_id, node_id, batch).await {
-        Ok(inserted) => {
-            (StatusCode::ACCEPTED, Json(json!({ "inserted": inserted }))).into_response()
-        }
-        Err(err) => api_error(StatusCode::CONFLICT, err.to_string()),
-    }
-}
-
-async fn v2_agent_task_logs(
-    State(cluster): State<Arc<ClusterManager>>,
-    Path(task_id): Path<String>,
-) -> impl IntoResponse {
-    match cluster.task_logs(&task_id).await {
-        Ok(logs) => (StatusCode::OK, Json(logs)).into_response(),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to load agent task logs: {err:#}"),
-        ),
-    }
-}
-
-async fn v2_agent_task_control(
-    State(cluster): State<Arc<ClusterManager>>,
-    Path(task_id): Path<String>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let Some(node_id) = agent_node_id(&headers) else {
-        return api_error(
-            StatusCode::UNAUTHORIZED,
-            "missing agent node id".to_string(),
-        );
-    };
-    if let Err(response) = authenticate_agent_headers(&cluster, node_id, &headers).await {
-        return response;
-    }
-    match cluster.task(&task_id).await {
-        Ok(Some(task)) if task.node_id == node_id => (
-            StatusCode::OK,
-            Json(AgentTaskControl {
-                stop_requested: task.stop_requested,
-            }),
-        )
-            .into_response(),
-        Ok(Some(_)) => api_error(
-            StatusCode::FORBIDDEN,
-            "task belongs to another node".to_string(),
-        ),
-        Ok(None) => api_error(StatusCode::NOT_FOUND, "agent task not found".to_string()),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to load agent task control: {err:#}"),
-        ),
-    }
-}
-
-async fn v2_agent_task_stop(
-    State(cluster): State<Arc<ClusterManager>>,
-    Path(task_id): Path<String>,
-) -> impl IntoResponse {
-    match cluster.stop_task(&task_id).await {
-        Ok(Some(task)) => (StatusCode::OK, Json(task)).into_response(),
-        Ok(None) => api_error(
-            StatusCode::CONFLICT,
-            "agent task is not active or was not found".to_string(),
-        ),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to stop agent task: {err:#}"),
-        ),
-    }
-}
-
-async fn v2_distributed_runs(State(cluster): State<Arc<ClusterManager>>) -> impl IntoResponse {
-    match cluster.distributed_runs().await {
-        Ok(runs) => (StatusCode::OK, Json(runs)).into_response(),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to list distributed runs: {err:#}"),
-        ),
-    }
-}
-
-async fn v2_distributed_run_create(
-    State(cluster): State<Arc<ClusterManager>>,
-    Json(request): Json<DistributedRunCreate>,
-) -> impl IntoResponse {
-    match cluster.start_distributed_run(request).await {
-        Ok(run) => (StatusCode::CREATED, Json(run)).into_response(),
-        Err(err) => api_error(StatusCode::BAD_REQUEST, err.to_string()),
-    }
-}
-
-async fn v2_distributed_run_get(
-    State(cluster): State<Arc<ClusterManager>>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    match cluster.distributed_run(&id).await {
-        Ok(Some(run)) => (StatusCode::OK, Json(run)).into_response(),
-        Ok(None) => api_error(
-            StatusCode::NOT_FOUND,
-            "distributed run not found".to_string(),
-        ),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to load distributed run: {err:#}"),
-        ),
-    }
-}
-
-async fn v2_distributed_run_stop(
-    State(cluster): State<Arc<ClusterManager>>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    match cluster.stop_distributed_run(&id).await {
-        Ok(Some(run)) => (StatusCode::OK, Json(run)).into_response(),
-        Ok(None) => api_error(
-            StatusCode::NOT_FOUND,
-            "distributed run not found".to_string(),
-        ),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to stop distributed run: {err:#}"),
-        ),
-    }
-}
-
-async fn v2_distributed_run_metrics(
-    State(cluster): State<Arc<ClusterManager>>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    match cluster.distributed_metrics(&id).await {
-        Ok(metrics) => (StatusCode::OK, Json(metrics)).into_response(),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to aggregate distributed metrics: {err:#}"),
-        ),
-    }
-}
-
-async fn v2_distributed_run_report_csv(
-    State(cluster): State<Arc<ClusterManager>>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    match cluster.distributed_run(&id).await {
-        Ok(Some(run)) => match cluster.distributed_metrics(&id).await {
-            Ok(metrics) => download_response(
-                "text/csv; charset=utf-8",
-                &format!("velamq-bench-distributed-{}.csv", run.id),
-                distributed_metrics_to_csv(&metrics),
-            ),
-            Err(err) => api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to aggregate distributed metrics: {err:#}"),
-            ),
-        },
-        Ok(None) => api_error(
-            StatusCode::NOT_FOUND,
-            "distributed run not found".to_string(),
-        ),
-        Err(err) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to load distributed run: {err:#}"),
-        ),
-    }
-}
-
-async fn authenticate_agent_headers(
-    cluster: &ClusterManager,
-    node_id: &str,
-    headers: &HeaderMap,
-) -> Result<(), Response> {
-    if !agent_protocol_supported(headers) {
-        return Err(api_error(
-            StatusCode::UPGRADE_REQUIRED,
-            format!("unsupported agent protocol; expected {AGENT_PROTOCOL_VERSION}"),
-        ));
-    }
-    let Some(token) = bearer_token(headers) else {
-        return Err(api_error(
-            StatusCode::UNAUTHORIZED,
-            "missing agent token".to_string(),
-        ));
-    };
-    cluster
-        .authenticate(node_id, token)
-        .await
-        .map_err(|err| api_error(StatusCode::UNAUTHORIZED, err.to_string()))
-}
-
-fn agent_node_id(headers: &HeaderMap) -> Option<&str> {
-    headers.get("x-velamq-agent-id")?.to_str().ok()
-}
-
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get("authorization")?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
-        .filter(|token| !token.is_empty())
-}
-
-fn agent_protocol_supported(headers: &HeaderMap) -> bool {
-    headers
-        .get("x-velamq-protocol-version")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u16>().ok())
-        == Some(AGENT_PROTOCOL_VERSION)
-}
-
 async fn v2_broker_create(
     State(manager): State<Arc<BenchManager>>,
     Json(mut profile): Json<BrokerProfile>,
@@ -1211,6 +699,9 @@ async fn v2_scenario_create(
     Json(mut scenario): Json<Scenario>,
 ) -> impl IntoResponse {
     normalize_scenario(&mut scenario, None);
+    if let Err(error) = validate_scenario(&scenario) {
+        return api_error(StatusCode::BAD_REQUEST, error.to_string());
+    }
     match manager.upsert_scenario(scenario).await {
         Ok(scenario) => (StatusCode::CREATED, Json(scenario)).into_response(),
         Err(err) => api_error(
@@ -1240,6 +731,9 @@ async fn v2_scenario_update(
     Json(mut scenario): Json<Scenario>,
 ) -> impl IntoResponse {
     normalize_scenario(&mut scenario, Some(id));
+    if let Err(error) = validate_scenario(&scenario) {
+        return api_error(StatusCode::BAD_REQUEST, error.to_string());
+    }
     match manager.upsert_scenario(scenario).await {
         Ok(scenario) => (StatusCode::OK, Json(scenario)).into_response(),
         Err(err) => api_error(
@@ -1531,6 +1025,8 @@ async fn v2_run_events(
     Path(run_id): Path<String>,
     Query(query): Query<SnapshotQuery>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    // Subscribe before reading SQLite so fast runs cannot finish in the replay gap.
+    let receiver = manager.subscribe_run_events();
     let replay = manager
         .snapshots_v2(
             &run_id,
@@ -1555,7 +1051,15 @@ async fn v2_run_events(
         });
     let replay = stream::iter(replay);
 
-    let live = BroadcastStream::new(manager.subscribe_run_events()).filter_map(move |event| {
+    let state = manager.state().await;
+    let initial = (state.run_id.as_deref() == Some(run_id.as_str()))
+        .then(|| RunEvent::RunStateChanged {
+            run_id: run_id.clone(),
+            run: state,
+        })
+        .and_then(run_sse_event)
+        .map(Ok);
+    let live = BroadcastStream::new(receiver).filter_map(move |event| {
         let run_id = run_id.clone();
         async move {
             match event {
@@ -1573,7 +1077,7 @@ async fn v2_run_events(
         }
     });
 
-    Sse::new(replay.chain(live)).keep_alive(KeepAlive::default())
+    Sse::new(replay.chain(stream::iter(initial)).chain(live)).keep_alive(KeepAlive::default())
 }
 
 async fn v2_annotations(
@@ -1727,8 +1231,11 @@ async fn v2_bundle_export(
         }
         collect_profile_ids_from_run(&run, &mut broker_ids, &mut payload_ids);
         let snapshots = if request.include_snapshots.unwrap_or(true) {
-            match manager.snapshots_v2(&run_id, None, None, 20_000).await {
-                Ok(snapshots) => snapshots,
+            match manager.report_v2(run_id).await {
+                Ok(Some(report)) => report.snapshots,
+                Ok(None) => {
+                    return api_error(StatusCode::NOT_FOUND, format!("run {run_id} not found"));
+                }
                 Err(err) => {
                     return api_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1889,7 +1396,14 @@ fn parse_bundle_import(
         });
     }
 
+    // A raw JSON export and the original {bundle, conflict} envelope both round-trip.
     let mut request: BundleImportRequest = serde_json::from_slice(body)
+        .or_else(|_| {
+            serde_json::from_slice(body).map(|bundle| BundleImportRequest {
+                bundle,
+                conflict: None,
+            })
+        })
         .map_err(|err| format!("failed to parse bundle JSON: {err}"))?;
     if request.conflict.is_none() {
         request.conflict = query_conflict;
@@ -1901,12 +1415,17 @@ fn bundle_from_zip(body: &[u8]) -> Result<BundleExport, String> {
     let reader = Cursor::new(body);
     let mut archive =
         ZipArchive::new(reader).map_err(|err| format!("failed to read zip: {err}"))?;
-    let mut file = archive
+    let file = archive
         .by_name("bundle.json")
         .map_err(|_| "zip bundle must contain bundle.json".to_string())?;
     let mut json = String::new();
-    file.read_to_string(&mut json)
+    let max = 256 * 1024 * 1024;
+    file.take(max + 1)
+        .read_to_string(&mut json)
         .map_err(|err| format!("failed to read bundle.json: {err}"))?;
+    if json.len() as u64 > max {
+        return Err("bundle.json exceeds 256 MiB".to_string());
+    }
     serde_json::from_str(&json).map_err(|err| format!("failed to parse bundle.json: {err}"))
 }
 
@@ -2059,7 +1578,9 @@ fn collect_profile_ids_from_run(
 ) {
     for workload in &run.workloads {
         if let Ok(config) = serde_json::from_str::<Workload>(&workload.config_snapshot_json) {
-            broker_ids.insert(config.broker_profile_id);
+            if !config.broker_profile_id.is_empty() {
+                broker_ids.insert(config.broker_profile_id);
+            }
             if let Some(payload_id) = config.payload_profile_id {
                 payload_ids.insert(payload_id);
             }
@@ -2073,7 +1594,9 @@ fn collect_profile_ids_from_scenario(
     payload_ids: &mut HashSet<String>,
 ) {
     for workload in scenario_workloads(scenario) {
-        broker_ids.insert(workload.broker_profile_id.clone());
+        if !workload.broker_profile_id.is_empty() {
+            broker_ids.insert(workload.broker_profile_id.clone());
+        }
         if let Some(payload_id) = &workload.payload_profile_id {
             payload_ids.insert(payload_id.clone());
         }
@@ -2169,8 +1692,10 @@ fn remap_run_package(package: &mut BundleRun, id_map: &mut BundleIdMap, run_id: 
         id_map.run_workloads.insert(original_id, new_id.clone());
         workload.id = new_id;
         workload.run_id = run_id.to_string();
-        if let Ok(mut config) = serde_json::from_str::<Workload>(&workload.config_snapshot_json) {
-            remap_workload(&mut config, id_map);
+        if let Ok(mut config) = serde_json::from_str::<velamq_bench::model::WorkloadSnapshot>(
+            &workload.config_snapshot_json,
+        ) {
+            remap_workload(&mut config.workload, id_map);
             if let Ok(json) = serde_json::to_string(&config) {
                 workload.config_snapshot_json = json;
             }
@@ -2319,6 +1844,17 @@ fn normalize_payload_profile(profile: &mut PayloadProfile, id: Option<String>) {
     profile.updated_at = now;
 }
 
+fn validate_scenario(scenario: &Scenario) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        scenario_workloads(scenario).next().is_some(),
+        "scenario must contain a workload"
+    );
+    for workload in scenario_workloads(scenario) {
+        workload.validate_request()?;
+    }
+    Ok(())
+}
+
 fn normalize_scenario(scenario: &mut Scenario, id: Option<String>) {
     if let Some(id) = id {
         scenario.id = id;
@@ -2328,6 +1864,20 @@ fn normalize_scenario(scenario: &mut Scenario, id: Option<String>) {
     }
     if scenario.name.trim().is_empty() {
         scenario.name = "Scenario".to_string();
+    }
+    let mut workload_ids = HashSet::new();
+    for stage in &mut scenario.stages {
+        let workloads = match stage {
+            ScenarioStage::Parallel { workloads } | ScenarioStage::Sequential { workloads } => {
+                workloads
+            }
+        };
+        for workload in workloads {
+            if workload.id.trim().is_empty() || !workload_ids.insert(workload.id.clone()) {
+                workload.id = Uuid::new_v4().to_string();
+                workload_ids.insert(workload.id.clone());
+            }
+        }
     }
     let now = Utc::now();
     if scenario.created_at.timestamp() == 0 {
@@ -2346,7 +1896,7 @@ async fn api_not_found() -> axum::response::Response {
 
 fn report_to_csv(report: &BenchReport) -> String {
     let mut csv = String::from(
-        "row_type,metric,value,run_id,ts,elapsed_ms,connected,published,received,errors,publish_rate,receive_rate,connect_rate,error_rate,latency_count,latency_avg_ms,latency_min_ms,latency_p50_ms,latency_p90_ms,latency_p95_ms,latency_p99_ms,latency_p999_ms,latency_max_ms\n",
+        "row_type,metric,value,run_id,ts,elapsed_ms,connected,published,received,errors,publish_rate,receive_rate,connect_rate,error_rate,latency_count,latency_avg_ms,latency_min_ms,latency_p50_ms,latency_p90_ms,latency_p95_ms,latency_p99_ms,latency_p999_ms,latency_max_ms,run_workload_id\n",
     );
 
     push_summary_row(&mut csv, &report.run.id, "status", &report.run.status);
@@ -2553,62 +2103,13 @@ fn report_to_csv(report: &BenchReport) -> String {
             snapshot.latency_p99_ms.to_string(),
             snapshot.latency_p999_ms.to_string(),
             snapshot.latency_max_ms.to_string(),
+            csv_escape(snapshot.run_workload_id.as_deref().unwrap_or_default()),
         ];
         csv.push_str(&row.join(","));
         csv.push('\n');
     }
 
     csv
-}
-
-fn distributed_metrics_to_csv(metrics: &DistributedMetrics) -> String {
-    let mut csv = String::from(
-        "series,node_id,task_id,run_id,ts,elapsed_ms,connected,published,received,errors,publish_rate,receive_rate,connect_rate,error_rate,latency_count,latency_avg_ms,latency_min_ms,latency_p50_ms,latency_p90_ms,latency_p95_ms,latency_p99_ms,latency_p999_ms,latency_max_ms\n",
-    );
-    for snapshot in &metrics.summary {
-        push_distributed_snapshot_row(&mut csv, "global", "", "", snapshot);
-    }
-    for node in &metrics.nodes {
-        for snapshot in &node.snapshots {
-            push_distributed_snapshot_row(&mut csv, "node", &node.node_id, &node.task_id, snapshot);
-        }
-    }
-    csv
-}
-
-fn push_distributed_snapshot_row(
-    csv: &mut String,
-    series: &str,
-    node_id: &str,
-    task_id: &str,
-    snapshot: &MetricSnapshot,
-) {
-    csv.push_str(&format!(
-        "{},{},{},{},{},{},{},{},{},{},{:.6},{:.6},{:.6},{:.6},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}\n",
-        csv_escape(series),
-        csv_escape(node_id),
-        csv_escape(task_id),
-        csv_escape(&snapshot.run_id),
-        csv_escape(&snapshot.ts.to_rfc3339()),
-        snapshot.elapsed_ms,
-        snapshot.connected,
-        snapshot.published,
-        snapshot.received,
-        snapshot.errors,
-        snapshot.publish_rate,
-        snapshot.receive_rate,
-        snapshot.connect_rate,
-        snapshot.error_rate,
-        snapshot.latency_count,
-        snapshot.latency_avg_ms,
-        snapshot.latency_min_ms,
-        snapshot.latency_p50_ms,
-        snapshot.latency_p90_ms,
-        snapshot.latency_p95_ms,
-        snapshot.latency_p99_ms,
-        snapshot.latency_p999_ms,
-        snapshot.latency_max_ms,
-    ));
 }
 
 fn push_summary_row(csv: &mut String, run_id: &str, metric: &str, value: impl ToString) {
@@ -2618,7 +2119,7 @@ fn push_summary_row(csv: &mut String, run_id: &str, metric: &str, value: impl To
         csv_escape(&value.to_string()),
         csv_escape(run_id)
     ));
-    csv.push_str(&",".repeat(19));
+    csv.push_str(&",".repeat(20));
     csv.push('\n');
 }
 

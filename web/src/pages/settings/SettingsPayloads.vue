@@ -3,6 +3,7 @@ import { computed, onMounted, reactive, ref } from 'vue';
 import { Edit, Plus, Save, Trash2, X } from 'lucide-vue-next';
 import { useI18n } from 'vue-i18n';
 import { api } from '@/api/client';
+import { useCopy } from '@/composables/useCopy';
 import { useProfilesStore } from '@/stores/profiles';
 import AppEmpty from '@/components/feedback/AppEmpty.vue';
 import AppError from '@/components/feedback/AppError.vue';
@@ -10,6 +11,8 @@ import type { PayloadKind, PayloadProfile } from '@/api/types';
 
 const profiles = useProfilesStore();
 const { t } = useI18n();
+const { tr } = useCopy();
+const variables = ref('{}');
 const editing = ref(false);
 const busy = ref(false);
 const error = ref('');
@@ -17,6 +20,7 @@ const form = reactive<Partial<PayloadProfile>>({ id: '', name: '', kind: fixedKi
 const kindName = computed({
   get: () => form.kind?.kind ?? 'fixed_bytes',
   set: (value: PayloadKind['kind']) => {
+    variables.value = '{"id":"client_id","ts":"now_ms"}';
     form.kind =
       value === 'fixed_bytes'
         ? fixedKind()
@@ -41,6 +45,7 @@ function startNew() {
 
 function edit(profile: PayloadProfile) {
   Object.assign(form, JSON.parse(JSON.stringify(profile)) as PayloadProfile);
+  variables.value = profile.kind.kind === 'json_template' ? JSON.stringify(profile.kind.vars) : '{}';
   editing.value = true;
 }
 
@@ -48,8 +53,16 @@ async function save() {
   busy.value = true;
   error.value = '';
   try {
+    if (!form.name?.trim()) throw new Error(tr('请输入载荷名称', 'Enter a payload name'));
+    if (form.kind?.kind === 'json_template') {
+      const vars = JSON.parse(variables.value || '{}');
+      if (!vars || Array.isArray(vars) || typeof vars !== 'object' || Object.values(vars).some(v => typeof v !== 'string')) {
+        throw new Error(tr('变量映射必须是键和值均为字符串的 JSON 对象', 'Use a JSON object mapping strings to strings'));
+      }
+      form.kind.vars = vars;
+    }
     if (form.id) await api.updatePayload({ ...form, id: form.id });
-    else await api.createPayload(form);
+    else await api.createPayload({ name: form.name || '', kind: form.kind ?? fixedKind() });
     editing.value = false;
     await profiles.load();
   } catch (err) {
@@ -93,7 +106,7 @@ async function remove(id: string) {
           <select v-model="kindName" class="control">
             <option value="fixed_bytes">{{ t('payloadKind.fixedBytes') }}</option>
             <option value="json_template">{{ t('payloadKind.jsonTemplate') }}</option>
-            <option value="csv_replay">{{ t('payloadKind.csvReplay') }}</option>
+            <option v-if="form.kind?.kind === 'csv_replay'" value="csv_replay" disabled>{{ t('payloadKind.csvReplay') }}</option>
             <option value="counter">{{ t('payloadKind.counter') }}</option>
           </select>
         </label>
@@ -104,10 +117,12 @@ async function remove(id: string) {
         <label class="checkbox-row"><input v-model="form.kind.with_timestamp" type="checkbox" /> {{ t('settings.payloads.withTimestamp') }}</label>
       </div>
       <div v-else-if="form.kind?.kind === 'json_template'" class="builder-section">
-        <label><span>{{ t('settings.payloads.template') }}</span><input v-model="form.kind.template" class="control" /></label>
-        <label><span>{{ t('settings.payloads.varsJson') }}</span><input :value="JSON.stringify(form.kind.vars)" class="control" @change="form.kind.vars = JSON.parse(($event.target as HTMLInputElement).value)" /></label>
+        <label><span>{{ t('settings.payloads.template') }}</span><textarea v-model="form.kind.template" class="control code-control" rows="4" spellcheck="false"></textarea></label>
+        <label><span>{{ t('settings.payloads.varsJson') }}</span><input v-model="variables" class="control" spellcheck="false" /></label>
+        <p class="muted-copy">{{ tr('可用变量包括 client_id、now_ms、now_iso 和 counter。计数器由每个客户端从 1 开始递增。', 'Use client_id, now_ms, now_iso or counter. Each client counts from 1.') }}</p>
       </div>
       <div v-else-if="form.kind?.kind === 'csv_replay'" class="sheet-grid">
+        <p>{{ tr('旧配置中的 CSV 回放暂不支持运行，请切换生成器。', 'CSV replay is unavailable. Select another generator.') }}</p>
         <label><span>{{ t('fields.path') }}</span><input v-model="form.kind.path" class="control" /></label>
         <label><span>{{ t('fields.column') }}</span><input v-model="form.kind.column" class="control" /></label>
         <label class="checkbox-row"><input v-model="form.kind.loop_when_done" type="checkbox" /> {{ t('settings.payloads.loopWhenDone') }}</label>

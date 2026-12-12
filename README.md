@@ -1,274 +1,132 @@
 # VelaMQ Bench
 
-VelaMQ Bench 是一个带 Web 控制台的 MQTT 压测平台，支持本机压测和多节点分布式压测。平台可以管理 MQTT Broker、复用压测场景、自动把任务切分到多个远程 Agent，并汇总连接数、吞吐、错误和延迟曲线。
+[简体中文](README.md) | [English](README.en.md) | [使用手册](https://www.velamq.com/#docs/velamq-bench/overview) | [下载 v0.4.0](https://github.com/hwkj-tech/velamq-bench/releases/tag/v0.4.0)
 
-## 功能概览
+VelaMQ Bench 是一款单机多协议压测工具。浏览器负责编排场景和查看报告，Rust 服务在本机发出流量并把数据保存到 SQLite。直接启动服务就能试跑内置的 HTTP 示例。
 
-- MQTT 3.1.1、MQTT 5.0。
-- MQTT、MQTTS、WebSocket、Secure WebSocket。
-- 用户名密码、系统 CA、自定义 CA、跳过证书校验、mTLS、ALPN。
-- 连接、发布、订阅压测，以及平稳、爬坡、阶梯、浸泡、尖峰负载。
-- 本机执行或多节点 Selected、Even、Capacity Weighted 调度。
-- 节点注册、心跳、标签、容量、Drain、禁用和任务停止。
-- 全局与每节点实时图表，延迟 P50/P90/P95/P99/P99.9 聚合。
-- PDF、SVG、CSV、本地运行 Bundle，以及分布式 CSV 导出。
+**从 0.3.0 升级**　0.4.0 使用单机执行器，已移除远程 Agent、节点管理和分布式调度。请先停止旧服务并备份完整数据目录，再使用副本验证场景和运行记录。
 
-## Release 中的两个安装包
+## 功能
 
-每个平台会生成两个独立安装包，不需要在同一台机器上同时安装：
+- HTTP/HTTPS 支持 GET、POST、PUT、PATCH、DELETE、HEAD 和 OPTIONS，可设置请求头、请求体、超时和预期状态码。
+- 原生 WebSocket 支持 WS/WSS 长连接、握手请求头和文本消息往返。
+- MQTT 3.1.1 和 5.0 支持连接、发布和订阅，可选 TCP、TLS、WebSocket 和安全 WebSocket。
+- MQTT 支持用户名密码、自定义 CA、mTLS、ALPN、遗嘱消息、MQTT 5 CONNECT 用户属性、会话和流控设置，可自动或手工分配网卡。
+- 可在同一场景中串行或并行运行不同协议，预览平稳、爬坡、阶梯、浸泡和尖峰五种负载曲线。
+- 实时查看连接数、吞吐、错误、延迟分位数和热力图，选择 2–4 次历史运行与基线对比。
+- 提供 PDF、SVG、CSV 报告和 ZIP、JSON 数据包，支持中英文和浅色、深色主题。
 
-| 安装包 | 部署位置 | 主要内容 |
-| --- | --- | --- |
-| `velamq-bench-<version>-<platform>` | 中心服务器/管理机 | `velamq-bench` 服务、Web 控制台、`velamq-connbench` 辅助工具 |
-| `velamq-bench-agent-<version>-<platform>` | 每台远程压测机 | `velamq-bench-agent`、Agent 部署文档、systemd 模板 |
+## 安装包
 
-支持的产物：
+GitHub Release 每个平台只生成一个 `velamq-bench-<version>-<platform>` 服务包，包含：
 
-- `linux-x86_64-musl`：Linux x86_64 静态链接包。
-- `linux-aarch64-musl`：Linux ARM64 静态链接包。
-- `macos-x86_64`：Intel Mac。
-- `macos-aarch64`：Apple Silicon Mac。
-- `windows-x86_64`：Windows x86_64。
+- `velamq-bench`：Web 服务和压测执行器。
+- `velamq-connbench`：轻量命令行连接压测工具。
+- `web/dist`：预构建 Web 控制台。
+- README、CHANGELOG 和 API 文档。
 
-Linux/macOS 使用 `.tar.gz`，Windows 使用 `.zip`。Release 同时提供 `SHA256SUMS`。
+支持 Linux x86_64/aarch64 musl、macOS x86_64/Apple Silicon 和 Windows x86_64。
 
-## 一、启动 VelaMQ Bench 服务
+## 快速启动
 
-### 1. 解压服务包
+### Linux / macOS
 
-Linux x86_64 示例：
+请将示例中的文件名和目录名换成实际下载的名称。
 
 ```bash
-tar -xzf velamq-bench-v0.3.0-linux-x86_64-musl.tar.gz
-cd velamq-bench-v0.3.0-linux-x86_64-musl
-```
-
-包内目录结构：
-
-```text
-velamq-bench
-velamq-connbench
-web/dist/
-README.md
-CHANGELOG.md
-```
-
-不要把 `web/dist` 移出当前目录，否则服务无法加载 Web 控制台。
-
-### 2. 仅使用本机压测
-
-```bash
+tar -xzf velamq-bench-v0.4.0-linux-x86_64-musl.tar.gz
+cd velamq-bench-v0.4.0-linux-x86_64-musl
+export VELAMQ_BIND=127.0.0.1:8088
+export VELAMQ_DATA_DIR="$PWD/data"
 ./velamq-bench
 ```
 
-默认监听 `127.0.0.1:8088`，浏览器打开：
+### Windows PowerShell
 
-```text
-http://127.0.0.1:8088
+```powershell
+Expand-Archive .\velamq-bench-v0.4.0-windows-x86_64.zip
+cd .\velamq-bench-v0.4.0-windows-x86_64
+$env:VELAMQ_BIND = '127.0.0.1:8088'
+$env:VELAMQ_DATA_DIR = "$PWD\data"
+.\velamq-bench.exe
 ```
 
-SQLite 数据默认保存在服务程序旁边的 `data/velamq-bench.sqlite3`。
+浏览器打开 `http://127.0.0.1:8088`。
 
-### 3. 开启远程 Agent 注册
-
-需要分布式压测时，给控制面设置首次注册口令：
-
-```bash
-export VELAMQ_BIND=0.0.0.0:8088
-export VELAMQ_DATA_DIR=/var/lib/velamq-bench
-export VELAMQ_BENCH_AGENT_BOOTSTRAP_TOKEN='replace-with-a-long-random-secret'
-./velamq-bench
-```
-
-生产环境建议让 `velamq-bench` 仍监听内网地址，在前面使用 Nginx、Caddy 或网关提供 HTTPS。Agent 会把 Broker 用户名、密码、证书和压测结果传给控制面，因此不要通过明文公网 HTTP 使用。
-
-### 服务端环境变量
+## 环境变量
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `VELAMQ_BIND` | `127.0.0.1:8088` | HTTP 监听地址 |
-| `VELAMQ_DATA_DIR` | 程序目录下的 `data` | SQLite 数据目录 |
-| `VELAMQ_WEB_ROOT` | 自动检测程序目录下的 `web` | 该目录下必须存在 `dist/index.html` |
-| `VELAMQ_BENCH_AGENT_BOOTSTRAP_TOKEN` | 空 | Agent 首次注册口令；为空时禁止新节点注册 |
+| `VELAMQ_BIND` | `127.0.0.1:8088` | Web/API 监听地址 |
+| `VELAMQ_DATA_DIR` | 可执行文件旁的 `data` | SQLite 数据目录 |
+| `VELAMQ_WEB_ROOT` | 自动检测 | 自定义 Web 根目录，目录下需有 `dist/index.html` |
 
-## 二、安装远程 Bench Agent
+如需从其他机器访问控制台，将 `VELAMQ_BIND` 设置为 `0.0.0.0:8088`，并在前面部署 HTTPS 反向代理和访问控制。压测流量仍由运行 `velamq-bench` 的本机发出。
 
-每台负载机只需要下载与操作系统、CPU 架构匹配的 `velamq-bench-agent-*` 包。
+## 使用流程
 
-### 1. Linux/macOS 前台启动
+### 1. 试跑 HTTP
 
-```bash
-tar -xzf velamq-bench-agent-v0.3.0-linux-x86_64-musl.tar.gz
-cd velamq-bench-agent-v0.3.0-linux-x86_64-musl
+打开「压测工作台」，保留默认的 GET 请求，点击「开始压测」。默认目标是本机的 `/api/v2/health`，10 个并发用户共享总速率，前 30 秒从每秒 10 次请求升至 100 次，共运行 60 秒。可随时停止。示例用于验证流程，评估业务性能时请换成获准测试的服务。
 
-export VELAMQ_CONTROL_URL=https://bench.example.com
-export VELAMQ_BENCH_AGENT_BOOTSTRAP_TOKEN='same-bootstrap-token-as-server'
-export VELAMQ_BENCH_AGENT_NAME=load-node-01
-export VELAMQ_BENCH_AGENT_LABELS=region=cn-east,tier=load
-export VELAMQ_BENCH_AGENT_MAX_CLIENTS=50000
-export VELAMQ_BENCH_AGENT_DATA_DIR=/var/lib/velamq-bench-agent
-./velamq-bench-agent
-```
+HTTP 默认以 2xx 为成功，也可以在高级设置中指定状态码。客户端读取完整响应，不跟随重定向。发送 JSON 时请设置 `Content-Type: application/json`。
 
-Agent 只主动访问 `VELAMQ_CONTROL_URL`，不需要开放 Agent 入站端口。
+### 2. 切换协议
 
-### 2. Windows PowerShell 启动
+- **WebSocket** 需要能回复消息的服务。把示例地址 `ws://127.0.0.1:9001/echo` 换成实际地址。每个用户复用连接，发送一条文本后等到下一条文本或二进制回复。首次往返包含握手时间，不校验回复内容。
+- **MQTT** 可直接填写 Broker，或在「设置」中保存并测试含认证、证书和会话信息的连接。使用 MQTT over WebSocket 时仍选 MQTT，再设置传输方式和路径。发布和订阅需使用匹配的主题及不同的客户端 ID。
+- **MQTT 消息** 可选定长字节、JSON 模板或递增计数器。要测量发布到接收的延迟，使用带时间戳且至少 40 字节的定长消息。暂不支持 CSV 文件回放。
 
-```powershell
-$env:VELAMQ_CONTROL_URL = 'https://bench.example.com'
-$env:VELAMQ_BENCH_AGENT_BOOTSTRAP_TOKEN = 'same-bootstrap-token-as-server'
-$env:VELAMQ_BENCH_AGENT_NAME = $env:COMPUTERNAME
-$env:VELAMQ_BENCH_AGENT_LABELS = 'region=cn-east,tier=load'
-$env:VELAMQ_BENCH_AGENT_MAX_CLIENTS = '50000'
-$env:VELAMQ_BENCH_AGENT_DATA_DIR = 'C:\ProgramData\VelaMQ Bench Agent'
-.\velamq-bench-agent.exe
-```
+### 3. 编排场景
 
-### 3. 确认注册成功
+可把当前配置保存为场景，也可以从「场景管理」或「模板库」开始。阶段依次执行，每个阶段可选择串行或并行。每次只运行一个本机任务，任务内可混合不同协议。总速率由同一负载内的客户端共享，每客户端速率则独立计算。实际吞吐还取决于可用并发数和响应时间。
 
-1. 登录 VelaMQ Bench Web 控制台。
-2. 打开 `Nodes` 页面。
-3. 确认节点状态为 `Online`，并检查名称、标签、版本和最大客户端数。
-4. 节点注册成功后，Agent 会把独立身份写入 `<data-dir>/identity.json`。
-5. 从 Agent 启动环境中删除 `VELAMQ_BENCH_AGENT_BOOTSTRAP_TOKEN`，然后重启 Agent。后续心跳使用节点独立 token，不再需要 bootstrap token。
+### 4. 分析与导出
 
-`identity.json` 包含节点凭证，只允许 Agent 运行账号读取。不要把它复制到其他节点，也不要提交到 Git。
+运行详情可按负载查看曲线、错误和配置。HTTP 和 WebSocket 统计请求往返延迟，MQTT 统计可识别时间戳的消息延迟。曲线显示各采样窗口的分位数，报告通过合并直方图估算整次运行的分位数。旧记录若缺少直方图则使用窗口分位数的最大值。
 
-### Agent 环境变量
+「运行记录」支持基线对比，「设置」中的偏好可调整回归阈值。可导出 PDF、SVG、CSV 或 ZIP 数据包，在「设置」中导入 ZIP 或 JSON。**请使用测试凭据**。请求头、查询参数、正文和 Broker 凭据可能保存在本地数据库与导出包中，分享前请检查。
 
-| 环境变量 | 必填 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `VELAMQ_CONTROL_URL` | 是 | 无 | 控制面地址，例如 `https://bench.example.com` |
-| `VELAMQ_BENCH_AGENT_BOOTSTRAP_TOKEN` | 首次注册 | 空 | 与服务端一致的首次注册口令 |
-| `VELAMQ_BENCH_AGENT_DATA_DIR` | 否 | `data/agent` | Agent 身份、SQLite 和运行数据目录 |
-| `VELAMQ_BENCH_AGENT_IDENTITY` | 否 | `<data-dir>/identity.json` | 自定义身份文件路径 |
-| `VELAMQ_BENCH_AGENT_NAME` | 否 | 系统主机名 | Nodes 页面显示名称 |
-| `VELAMQ_BENCH_AGENT_LABELS` | 否 | 空 | 逗号分隔的调度标签 |
-| `VELAMQ_BENCH_AGENT_MAX_CLIENTS` | 否 | `50000` | Capacity Weighted 调度权重，不是操作系统硬限制 |
+## 本地构建
 
-Linux systemd、macOS launchd、Windows 服务化、升级和故障排查参见 [Bench Agent 部署指南](docs/bench-agent-deployment.md)。
-
-## 三、配置 MQTT Broker
-
-打开 `Settings -> Brokers`，新建 Broker Profile：
-
-1. 选择 MQTT 3.1.1 或 MQTT 5.0。
-2. 选择 `mqtt`、`mqtts`、`ws` 或 `wss`。
-3. 填写主机、端口、WebSocket Path、Keep Alive 和连接超时。
-4. 按需配置用户名密码。
-5. TLS 可配置系统根证书、自定义 CA、客户端证书和私钥、ALPN。
-6. MQTT 5 可配置 Session Expiry、Receive Maximum、Maximum Packet Size 等属性。
-7. 保存后点击连接测试。
-
-生产环境应保持证书校验开启。“跳过证书校验”只用于隔离测试环境。
-
-## 四、创建并运行压测场景
-
-### 本机运行
-
-1. 打开 `Scenarios`，创建场景。
-2. 添加 Connection、Publish 或 Subscribe workload。
-3. 选择 Broker、客户端数、Client ID 模板、Topic、QoS、负载曲线和持续时间。
-4. 保存场景后选择本机运行。
-5. 在 Run Detail 查看连接、吞吐、延迟、错误和日志。
-
-### 分布式运行
-
-1. 确认需要的 Agent 在 `Nodes` 页面为 Online，且没有被 Drain/Disable。
-2. 打开已保存场景的详情页，选择“分布式运行”。
-3. 选择调度方式：
-   - `Selected`：只使用手工选中的节点，平均分配。
-   - `Even`：使用所有满足标签条件的可用节点，平均分配。
-   - `Capacity Weighted`：按各节点 `MAX_CLIENTS` 比例分配。
-4. 可填写必需标签，例如 `region=cn-east`，只选择匹配节点。
-5. 启动后进入 Distributed Run Detail。
-
-控制面会自动切分客户端数、Client ID 起始编号和发送速率，保证同一个 workload 在不同节点的客户端编号不重叠。结果页同时展示全局聚合曲线和每节点执行明细。
-
-## 五、结果与导出
-
-本机 Run Detail 支持：
-
-- PDF 完整报告。
-- SVG 图表。
-- CSV 指标数据。
-- 包含场景、Broker、Payload、指标和备注的 ZIP Bundle。
-
-分布式 Run Detail 支持导出全局和每节点对齐后的 CSV 数据。
-
-API 示例：
-
-```bash
-curl 'http://127.0.0.1:8088/api/v2/runs/run-id/report.svg?lang=zh-CN' -o report.svg
-curl 'http://127.0.0.1:8088/api/v2/runs/run-id/report.pdf?lang=zh-CN' -o report.pdf
-curl 'http://127.0.0.1:8088/api/v2/runs/run-id/report.csv' -o report.csv
-curl 'http://127.0.0.1:8088/api/v2/distributed-runs/run-id/report.csv' -o distributed.csv
-```
-
-## 六、节点运维
-
-- 维护节点：先在 Nodes 页面执行 Drain，等待当前任务完成，再停止 Agent。
-- 恢复节点：启动 Agent 后取消 Drain。
-- 永久下线：Drain、停止 Agent，然后从 Nodes 页面删除。
-- 身份泄露：删除控制面的旧节点和 Agent 本地 `identity.json`，再用 bootstrap token 重新注册。
-- 升级顺序：先升级 `velamq-bench` 服务，再逐台 Drain 并升级 `velamq-bench-agent`。
-- 服务端必须备份 `VELAMQ_DATA_DIR`；Agent 的身份文件也应安全备份，但不能在多台机器间复用。
-
-## 七、版本与自动 Release
-
-发布版本同时由 `Cargo.toml` 的 `package.version` 和 Git Tag 控制，两者必须一致。工作流会拒绝版本不一致的构建。
-
-发布 `0.3.0` 示例：
-
-1. 修改 `Cargo.toml`：
-
-   ```toml
-   [package]
-   version = "0.3.0"
-   ```
-
-2. 更新 `Cargo.lock` 和 `CHANGELOG.md`：
-
-   ```bash
-   cargo check
-   git add Cargo.toml Cargo.lock CHANGELOG.md
-   git commit -m 'chore: prepare v0.3.0'
-   ```
-
-3. 创建并推送 Tag：
-
-   ```bash
-   git tag v0.3.0
-   git push origin master
-   git push origin v0.3.0
-   ```
-
-GitHub Actions 将为每个平台构建服务包和 Agent 包，生成 SHA-256 校验文件并发布到 GitHub Releases。也可以在 Actions 页面手动运行 Release workflow，但输入的 Tag 必须已经存在且与 `Cargo.toml` 一致。
-
-## 八、源码开发
-
-后端：
-
-```bash
-cargo run --bin velamq-bench
-```
-
-前端：
+要求 Rust stable、Node.js 22+ 和 npm：
 
 ```bash
 cd web
-npm install
-npm run lint
-npm run lint:i18n
-npm run lint:a11y
-npm run typecheck
+npm ci
 npm run build
-```
-
-构建全部二进制：
-
-```bash
+cd ..
 cargo build --release --bins
 ```
 
-API 摘要参见 [docs/api.md](docs/api.md)，分布式架构和后续加固项参见 [分布式压测实施计划](docs/distributed-benchmark-plan.md)。旧 `/api/bench/*` API 仍暂时保留兼容性。
+启动：
+
+```bash
+VELAMQ_WEB_ROOT="$PWD/web" cargo run --release --bin velamq-bench
+```
+
+验证：
+
+```bash
+cargo test --all-targets --locked
+cargo build --locked --bin velamq-bench
+python3 scripts/smoke.py
+cd web
+npm run lint
+npm run lint:i18n
+npm run lint:a11y
+npm run build
+```
+
+## 自动发布
+
+创建与 `Cargo.toml` 版本一致的 Tag 即可触发 GitHub Actions：
+
+```bash
+git tag v0.4.0
+git push origin v0.4.0
+```
+
+Release workflow 会为 Linux musl、macOS 和 Windows 构建单机服务包，生成 `SHA256SUMS` 并发布到 GitHub Releases。
+
+API 参见 [docs/api.md](docs/api.md)。

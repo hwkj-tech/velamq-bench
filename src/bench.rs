@@ -1,7 +1,16 @@
+mod payload;
+mod request;
+
+pub use payload::PayloadProgram;
+
+use request::PreparedRequest;
 use std::{
-    collections::{BTreeMap, VecDeque, hash_map::DefaultHasher},
+    collections::{BTreeMap, HashMap, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
-    sync::Arc,
+    sync::{
+        Arc, Mutex as StdMutex, RwLock as StdRwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -29,9 +38,9 @@ use crate::{
         Annotation, AuthConfig, BenchConfig, BenchEvent, BenchMode, BenchReport, BenchRun,
         BenchSpecimen, BenchStatus, BenchTemplate, BrokerProfile, BrokerProtocol, LoadProfile,
         LoadShape, LogLine, MetricSnapshot, MqttVersion, NetworkBindMode, NetworkInterfaceInfo,
-        PayloadKind, PayloadProfile, QosLevel, Run, RunStatus, RunWorkload, RuntimeView, Scenario,
-        ScenarioStage, SpecimenUpdate, StartBenchRequest, StartResponse, TemplateDraft, Workload,
-        WorkloadKind, normalize_websocket_path,
+        PayloadKind, PayloadProfile, QosLevel, RateScope, Run, RunStatus, RunWorkload, RuntimeView,
+        Scenario, ScenarioStage, SpecimenUpdate, StartBenchRequest, StartResponse, TemplateDraft,
+        Workload, WorkloadRateQuota, normalize_websocket_path,
     },
     runtime::{
         load_clock::LoadClock,
@@ -94,6 +103,7 @@ pub struct BenchManager {
     events: broadcast::Sender<BenchEvent>,
     run_events: broadcast::Sender<RunEvent>,
     current: Mutex<Option<BenchHandle>>,
+    rate_controls: RwLock<HashMap<String, Arc<WorkloadRateControl>>>,
 }
 
 #[derive(Debug)]
@@ -131,12 +141,104 @@ pub struct RuntimeSummary {
     pub state: RuntimeView,
 }
 
-#[derive(Debug, Clone)]
 struct RuntimeWorkloadPlan {
+    request: Option<Arc<PreparedRequest>>,
+    workload_id: String,
     run_workload_id: String,
     name: String,
     config: BenchConfig,
     load: LoadProfile,
+    rate_control: Arc<WorkloadRateControl>,
+}
+
+#[derive(Debug)]
+struct WorkloadRateControl {
+    connect_rate: StdRwLock<Option<f64>>,
+    message_rate: StdRwLock<Option<f64>>,
+    revision: AtomicU64,
+    changed: watch::Sender<u64>,
+}
+
+impl Default for WorkloadRateControl {
+    fn default() -> Self {
+        let (changed, _) = watch::channel(0);
+        Self {
+            connect_rate: StdRwLock::new(None),
+            message_rate: StdRwLock::new(None),
+            revision: AtomicU64::new(0),
+            changed,
+        }
+    }
+}
+
+impl WorkloadRateControl {
+    fn connect_rate(&self) -> Option<f64> {
+        *self
+            .connect_rate
+            .read()
+            .expect("rate control lock poisoned")
+    }
+
+    fn message_rate(&self) -> Option<f64> {
+        *self
+            .message_rate
+            .read()
+            .expect("rate control lock poisoned")
+    }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    fn update(&self, connect_rate: Option<f64>, message_rate: Option<f64>) {
+        *self
+            .connect_rate
+            .write()
+            .expect("rate control lock poisoned") = connect_rate;
+        *self
+            .message_rate
+            .write()
+            .expect("rate control lock poisoned") = message_rate;
+        let revision = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        self.changed.send_replace(revision);
+    }
+}
+
+#[derive(Debug)]
+struct SharedRatePacer {
+    clock: LoadClock,
+    next: StdMutex<Instant>,
+    control: Arc<WorkloadRateControl>,
+    revision: AtomicU64,
+}
+
+impl SharedRatePacer {
+    fn new(shape: LoadShape, control: Arc<WorkloadRateControl>) -> Self {
+        let revision = control.revision.load(Ordering::Acquire);
+        Self {
+            clock: LoadClock::new(shape),
+            next: StdMutex::new(Instant::now()),
+            control,
+            revision: AtomicU64::new(revision),
+        }
+    }
+
+    fn reserve(&self) -> Instant {
+        let now = Instant::now();
+        let rate = self
+            .control
+            .message_rate()
+            .unwrap_or_else(|| self.clock.instant_rate(now));
+        let interval = LoadClock::interval_for_rate(rate);
+        let mut next = self.next.lock().expect("shared rate pacer lock poisoned");
+        let revision = self.control.revision.load(Ordering::Acquire);
+        if self.revision.swap(revision, Ordering::AcqRel) != revision {
+            *next = now;
+        }
+        let reserved = (*next).max(now);
+        *next = reserved + interval;
+        reserved
+    }
 }
 
 impl NetworkBindingPlan {
@@ -229,6 +331,7 @@ impl BenchManager {
             events,
             run_events,
             current: Mutex::new(None),
+            rate_controls: RwLock::new(HashMap::new()),
         })
     }
 
@@ -242,6 +345,15 @@ impl BenchManager {
 
     pub async fn state(&self) -> RuntimeView {
         self.runtime.read().await.clone()
+    }
+
+    pub async fn apply_rate_quotas(&self, quotas: &[WorkloadRateQuota]) {
+        let controls = self.rate_controls.read().await;
+        for quota in quotas {
+            if let Some(control) = controls.get(&quota.workload_id) {
+                control.update(quota.connect_rate, quota.message_rate);
+            }
+        }
     }
 
     pub async fn history(
@@ -349,6 +461,7 @@ impl BenchManager {
         let Some(profile) = self.storage.get_broker_profile(id).await? else {
             return Ok(None);
         };
+        profile.validate().map_err(anyhow::Error::msg)?;
         let config = config_from_broker_profile(&profile);
         let started = Instant::now();
         if config.mqtt_version == MqttVersion::V5_0 {
@@ -617,6 +730,8 @@ impl BenchManager {
             let workloads = stage_workloads(stage);
             let mut configs = Vec::with_capacity(workloads.len());
             for workload in workloads {
+                let request = PreparedRequest::prepare(workload)
+                    .map_err(|err| format!("failed to prepare request: {err:#}"))?;
                 let config = self
                     .legacy_config_from_workload(workload)
                     .await
@@ -627,26 +742,59 @@ impl BenchManager {
                     workload.id.clone()
                 };
                 let run_workload_id = format!("rw-{}", Uuid::new_v4());
+                let rate_control = Arc::new(WorkloadRateControl::default());
+                let broker_endpoint = (!workload.kind.is_request()).then(|| {
+                    let host = config.host.split(['?', '#']).next().unwrap_or_default();
+                    let host = host.split_once("://").map_or(host, |(_, host)| host);
+                    let host = host
+                        .split('/')
+                        .next()
+                        .unwrap_or_default()
+                        .rsplit('@')
+                        .next()
+                        .unwrap_or_default();
+                    crate::model::BrokerEndpoint {
+                        host: host.to_owned(),
+                        port: config.port,
+                        protocol: config.protocol,
+                    }
+                });
+                let snapshot = crate::model::WorkloadSnapshot {
+                    workload: workload.clone(),
+                    broker_endpoint,
+                };
                 run_workloads.push(RunWorkload {
                     id: run_workload_id.clone(),
                     run_id: run_id.clone(),
                     workload_id: workload_id.clone(),
                     kind: workload.kind.clone(),
-                    config_snapshot_json: serde_json::to_string(workload)
+                    config_snapshot_json: serde_json::to_string(&snapshot)
                         .map_err(|err| format!("failed to snapshot workload: {err}"))?,
                 });
                 first_config.get_or_insert_with(|| config.clone());
                 configs.push(RuntimeWorkloadPlan {
+                    request,
+                    workload_id,
                     run_workload_id,
                     name: workload.name.clone(),
                     config,
                     load: workload.load.clone(),
+                    rate_control,
                 });
             }
             stage_configs.push((stage_is_parallel(stage), configs));
         }
 
         let first_config = first_config.unwrap_or_default();
+        {
+            let mut controls = self.rate_controls.write().await;
+            controls.clear();
+            for (_, plans) in &stage_configs {
+                for plan in plans {
+                    controls.insert(plan.workload_id.clone(), Arc::clone(&plan.rate_control));
+                }
+            }
+        }
         let specimen = BenchSpecimen {
             id: Uuid::new_v4().to_string(),
             run_id: run_id.clone(),
@@ -728,40 +876,48 @@ impl BenchManager {
     }
 
     async fn legacy_config_from_workload(&self, workload: &Workload) -> Result<BenchConfig> {
-        let mut config = workload
-            .flatten_to_legacy()
-            .unwrap_or_else(|| config_from_workload(workload));
+        let mut config = workload.summary_config();
+        if workload.kind.is_request() {
+            return Ok(config);
+        }
+        if config.clients == 0 || config.sample_interval_ms == 0 {
+            return Err(anyhow!("clients and sample_interval_ms must be positive"));
+        }
 
-        if let Some(profile) = self
+        let profile = self
             .storage
             .get_broker_profile(&workload.broker_profile_id)
             .await?
+            .context("MQTT broker profile is missing or has been deleted")?;
+        profile.validate().map_err(anyhow::Error::msg)?;
+        let broker_config = config_from_broker_profile(&profile);
+        config.host = broker_config.host;
+        config.port = broker_config.port;
+        config.protocol = broker_config.protocol;
+        config.mqtt_version = broker_config.mqtt_version;
+        config.websocket_path = broker_config.websocket_path;
+        config.keepalive_secs = broker_config.keepalive_secs;
+        config.connection_timeout_secs = broker_config.connection_timeout_secs;
+        config.clean_session = broker_config.clean_session;
+        config.username = broker_config.username;
+        config.password = broker_config.password;
+        config.tls = broker_config.tls;
+        config.last_will = broker_config.last_will;
+        config.mqtt5 = broker_config.mqtt5;
+
+        if let Some(payload_id) = workload
+            .payload_profile_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
         {
-            config.host = profile.host;
-            config.port = profile.port;
-            config.protocol = profile.protocol;
-            config.websocket_path = profile.websocket_path;
-            config.keepalive_secs = profile.keepalive_secs;
-            config.clean_session = profile.clean_session;
-            if let Some(AuthConfig::UserPassword { username, password }) = profile.auth {
-                config.username = Some(username);
-                config.password = Some(password);
-            }
+            let profile = self
+                .storage
+                .get_payload_profile(payload_id)
+                .await?
+                .context("MQTT payload profile has been deleted")?;
+            PayloadProgram::configure(&mut config, profile.kind)?;
         }
-
-        if let Some(payload_id) = &workload.payload_profile_id {
-            if let Some(profile) = self.storage.get_payload_profile(payload_id).await? {
-                if let PayloadKind::FixedBytes {
-                    size,
-                    with_timestamp,
-                } = profile.kind
-                {
-                    config.payload_size = size;
-                    config.payload_timestamp = with_timestamp;
-                }
-            }
-        }
-
+        config.validate().map_err(anyhow::Error::msg)?;
         Ok(config)
     }
 
@@ -943,6 +1099,8 @@ impl BenchManager {
                         worker_handles,
                         None,
                         None,
+                        RateScope::PerClient,
+                        Arc::new(WorkloadRateControl::default()),
                         &mut stop_rx,
                     )
                     .await;
@@ -1051,6 +1209,7 @@ impl BenchManager {
     ) {
         let mut final_status = BenchStatus::Completed;
 
+        let run_start = Instant::now();
         for (parallel, workloads) in stages {
             if *stop_rx.borrow() {
                 final_status = BenchStatus::Stopped;
@@ -1065,25 +1224,35 @@ impl BenchManager {
                         let run_id = run_id.clone();
                         let stop_rx = stop_rx.clone();
                         tokio::spawn(async move {
-                            manager.run_workload_benchmark(run_id, plan, stop_rx).await
+                            manager
+                                .run_workload_benchmark(run_id, run_start, plan, stop_rx)
+                                .await
                         })
                     })
                     .collect::<Vec<_>>();
                 for result in join_all(handles).await {
-                    if matches!(result, Ok(BenchStatus::Stopped)) {
-                        final_status = BenchStatus::Stopped;
+                    match result {
+                        Ok(BenchStatus::Completed) => {}
+                        Ok(BenchStatus::Stopped) => final_status = BenchStatus::Stopped,
+                        _ => {
+                            final_status = BenchStatus::Failed;
+                            break;
+                        }
                     }
                 }
             } else {
                 for plan in workloads {
                     let status = Arc::clone(&self)
-                        .run_workload_benchmark(run_id.clone(), plan, stop_rx.clone())
+                        .run_workload_benchmark(run_id.clone(), run_start, plan, stop_rx.clone())
                         .await;
-                    if status == BenchStatus::Stopped {
-                        final_status = BenchStatus::Stopped;
+                    if status != BenchStatus::Completed {
+                        final_status = status;
                         break;
                     }
                 }
+            }
+            if final_status != BenchStatus::Completed {
+                break;
             }
         }
 
@@ -1133,109 +1302,101 @@ impl BenchManager {
     async fn run_workload_benchmark(
         self: Arc<Self>,
         run_id: String,
+        run_start: Instant,
         plan: RuntimeWorkloadPlan,
-        stop_rx: watch::Receiver<bool>,
+        mut stop_rx: watch::Receiver<bool>,
     ) -> BenchStatus {
         if *stop_rx.borrow() {
             return BenchStatus::Stopped;
         }
 
         let RuntimeWorkloadPlan {
+            request,
+            workload_id: _,
             run_workload_id,
             name: workload_name,
             config,
             load,
+            rate_control,
         } = plan;
         let sampler = Arc::new(WorkloadSampler::new(&run_id, &run_workload_id));
         let worker_handles = Arc::new(Mutex::new(Vec::with_capacity(config.clients)));
         let (local_stop_tx, local_stop_rx) = watch::channel(false);
-        let local_stop_bridge = {
-            let local_stop_tx = local_stop_tx.clone();
-            let mut stop_rx = stop_rx.clone();
-            tokio::spawn(async move {
-                if stop_rx.changed().await.is_ok() && *stop_rx.borrow() {
-                    let _ = local_stop_tx.send(true);
-                }
-            })
-        };
-        let binding_plan = match NetworkBindingPlan::from_config(&config) {
-            Ok(plan) => plan,
-            Err(err) => {
-                self.push_log(
-                    "warn",
-                    format!(
+        let mut previous = CounterSample::default();
+        let mut previous_tick = Instant::now();
+        self.publish_snapshot(sampler.snapshot(run_start, &mut previous, &mut previous_tick))
+            .await;
+        let duration_ms = load.total_duration_ms;
+        let sample_interval = Duration::from_millis(config.sample_interval_ms);
+        let started = Instant::now();
+        previous_tick = started;
+        let launcher = if let Some(request) = request {
+            tokio::spawn(request.launch(
+                Arc::clone(&self),
+                Arc::clone(&sampler),
+                Arc::clone(&worker_handles),
+                config.clients,
+                load,
+                local_stop_rx,
+            ))
+        } else {
+            let binding_plan = match NetworkBindingPlan::from_config(&config) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    let warning = format!(
                         "workload {workload_name} failed to scan network interfaces: {err:#}; using system routing"
-                    ),
-                )
-                .await;
-                NetworkBindingPlan {
-                    mode: NetworkBindMode::System,
-                    devices: Vec::new(),
+                    );
+                    self.push_log("warn", warning).await;
+                    NetworkBindingPlan {
+                        mode: NetworkBindMode::System,
+                        devices: Vec::new(),
+                    }
                 }
-            }
-        };
-        let config = Arc::new(config);
-        let binding_plan = Arc::new(binding_plan);
-
-        let launcher = {
+            };
             let manager = Arc::clone(&self);
             let run_id = run_id.clone();
-            let config = Arc::clone(&config);
-            let binding_plan = Arc::clone(&binding_plan);
             let sampler = Arc::clone(&sampler);
             let worker_handles = Arc::clone(&worker_handles);
-            let mut stop_rx = local_stop_rx.clone();
+            let mut stop_rx = local_stop_rx;
             tokio::spawn(async move {
                 manager
                     .launch_clients(
                         run_id,
-                        config,
-                        binding_plan,
+                        Arc::new(config),
+                        Arc::new(binding_plan),
                         sampler,
                         worker_handles,
-                        Some(load.connect_shape.clone()),
-                        Some(load.message_shape.clone()),
+                        Some(load.connect_shape),
+                        Some(load.message_shape),
+                        load.message_rate_scope,
+                        rate_control,
                         &mut stop_rx,
                     )
                     .await;
             })
         };
 
-        let mut ticker = tokio::time::interval(Duration::from_millis(config.sample_interval_ms));
+        let mut ticker = tokio::time::interval_at(started + sample_interval, sample_interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-
-        let mut previous = CounterSample::default();
-        let mut previous_tick = Instant::now();
-        let started_instant = Instant::now();
-        let duration_sleep = tokio::time::sleep(Duration::from_secs(config.duration_secs));
-        tokio::pin!(duration_sleep);
-        let mut stop_rx = local_stop_rx;
-        let final_status;
-
-        loop {
+        let deadline = started + Duration::from_millis(duration_ms);
+        let mut final_status = loop {
             tokio::select! {
+                biased;
+                _ = stop_rx.changed() => break BenchStatus::Stopped,
+                _ = tokio::time::sleep_until(deadline), if duration_ms > 0 => break BenchStatus::Completed,
                 _ = ticker.tick() => {
-                    let snapshot =
-                        sampler.snapshot(started_instant, &mut previous, &mut previous_tick);
-                    self.publish_snapshot(snapshot).await;
-                }
-                changed = stop_rx.changed() => {
-                    if changed.is_ok() && *stop_rx.borrow() {
-                        final_status = BenchStatus::Stopped;
-                        break;
-                    }
-                }
-                _ = &mut duration_sleep, if config.duration_secs > 0 => {
-                    let _ = local_stop_tx.send(true);
-                    final_status = BenchStatus::Completed;
-                    break;
+                    self.publish_snapshot(sampler.snapshot(run_start, &mut previous, &mut previous_tick)).await;
                 }
             }
-        }
+        };
 
+        // Capture active clients even for tests shorter than one sampling window.
+        let end = sampler.snapshot(run_start, &mut previous, &mut previous_tick);
         let _ = local_stop_tx.send(true);
-        local_stop_bridge.abort();
-        let _ = launcher.await;
+        self.publish_snapshot(end).await;
+        if launcher.await.is_err() {
+            final_status = BenchStatus::Failed;
+        }
 
         let handles = {
             let mut handles = worker_handles.lock().await;
@@ -1245,21 +1406,24 @@ impl BenchManager {
             .iter()
             .map(JoinHandle::abort_handle)
             .collect::<Vec<_>>();
-        if tokio::time::timeout(Duration::from_secs(5), join_all(handles))
-            .await
-            .is_err()
-        {
-            for abort in aborts {
-                abort.abort();
+        match tokio::time::timeout(Duration::from_secs(5), join_all(handles)).await {
+            Ok(results) if results.iter().all(Result::is_ok) => {}
+            _ => {
+                for abort in aborts {
+                    abort.abort();
+                }
+                final_status = BenchStatus::Failed;
+                self.push_log(
+                    "error",
+                    format!(
+                        "some client tasks for workload {workload_name} failed or were aborted"
+                    ),
+                )
+                .await;
             }
-            self.push_log(
-                "warn",
-                format!("some client tasks for workload {workload_name} were aborted"),
-            )
-            .await;
         }
 
-        let snapshot = sampler.snapshot(started_instant, &mut previous, &mut previous_tick);
+        let snapshot = sampler.snapshot(run_start, &mut previous, &mut previous_tick);
         self.publish_snapshot(snapshot).await;
         final_status
     }
@@ -1273,9 +1437,15 @@ impl BenchManager {
         worker_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
         connect_shape: Option<LoadShape>,
         message_shape: Option<LoadShape>,
+        message_rate_scope: RateScope,
+        rate_control: Arc<WorkloadRateControl>,
         stop_rx: &mut watch::Receiver<bool>,
     ) {
         let connect_clock = connect_shape.map(LoadClock::new);
+        let shared_message_pacer = message_shape
+            .clone()
+            .map(|shape| Arc::new(SharedRatePacer::new(shape, Arc::clone(&rate_control))));
+        let mut rate_changes = rate_control.subscribe();
 
         for offset in 0..config.clients {
             if *stop_rx.borrow() {
@@ -1292,15 +1462,18 @@ impl BenchManager {
                 Arc::clone(&counters),
                 Arc::clone(&self),
                 message_shape.clone(),
+                message_rate_scope,
+                shared_message_pacer.clone(),
                 stop_rx.clone(),
             ));
             worker_handles.lock().await.push(worker);
 
-            if let Some(delay) = launch_delay(&config, connect_clock.as_ref()) {
+            if let Some(delay) = launch_delay(&config, connect_clock.as_ref(), &rate_control) {
                 tokio::select! {
                     _ = stop_rx.changed() => {
                         break;
                     }
+                    _ = rate_changes.changed() => {}
                     _ = tokio::time::sleep(delay) => {}
                 }
             }
@@ -1423,17 +1596,10 @@ async fn run_client(
     counters: Arc<WorkloadSampler>,
     manager: Arc<BenchManager>,
     message_shape: Option<LoadShape>,
+    message_rate_scope: RateScope,
+    shared_message_pacer: Option<Arc<SharedRatePacer>>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    let client_id = config.client_id_for(index);
-    let topic = config.topic_for(index);
-    let static_payload = if config.payload_timestamp {
-        Vec::new()
-    } else {
-        build_payload(config.payload_size, index, None)
-    };
-    let qos = qos(config.qos);
-
     if config.mqtt_version == MqttVersion::V5_0 {
         run_client_v5(
             index,
@@ -1443,11 +1609,18 @@ async fn run_client(
             counters,
             manager,
             message_shape,
+            message_rate_scope,
+            shared_message_pacer,
             stop_rx,
         )
         .await;
         return;
     }
+
+    let client_id = config.client_id_for(index);
+    let topic = config.topic_for(index);
+    let mut next_payload = payload::generator(&config, index, &client_id);
+    let qos = qos(config.qos);
 
     let mut mqtt_options = match mqtt_options_for_client(client_id.clone(), &config) {
         Ok(options) => options,
@@ -1464,6 +1637,18 @@ async fn run_client(
     };
     mqtt_options.set_keep_alive(Duration::from_secs(config.keepalive_secs.into()));
     mqtt_options.set_clean_session(config.clean_session);
+    if let Some(will) = &config.last_will {
+        mqtt_options.set_last_will(rumqttc::LastWill::new(
+            will.topic.replace("{id}", &client_id),
+            will.payload.as_bytes().to_vec(),
+            match will.qos {
+                QosLevel::Qos0 => QoS::AtMostOnce,
+                QosLevel::Qos1 => QoS::AtLeastOnce,
+                QosLevel::Qos2 => QoS::ExactlyOnce,
+            },
+            will.retain,
+        ));
+    }
     if let Some(username) = config.username.as_deref().filter(|value| !value.is_empty()) {
         mqtt_options.set_credentials(username, config.password.clone().unwrap_or_default());
     }
@@ -1487,7 +1672,15 @@ async fn run_client(
     }
 
     let message_clock = message_shape.map(LoadClock::new);
-    let publish_sleep = tokio::time::sleep(publish_delay(&config, message_clock.as_ref()));
+    let mut rate_changes = shared_message_pacer
+        .as_ref()
+        .map(|pacer| pacer.control.subscribe());
+    let publish_sleep = tokio::time::sleep_until(next_publish_at(
+        &config,
+        message_clock.as_ref(),
+        message_rate_scope,
+        shared_message_pacer.as_deref(),
+    ));
     tokio::pin!(publish_sleep);
 
     let mut connected = false;
@@ -1500,13 +1693,26 @@ async fn run_client(
                     break;
                 }
             }
+            changed = async {
+                match rate_changes.as_mut() {
+                    Some(receiver) => receiver.changed().await,
+                    None => std::future::pending().await,
+                }
+            }, if config.mode == BenchMode::Pub => {
+                if changed.is_ok() {
+                    publish_sleep.as_mut().reset(next_publish_at(
+                        &config,
+                        message_clock.as_ref(),
+                        message_rate_scope,
+                        shared_message_pacer.as_deref(),
+                    ));
+                }
+            }
             _ = &mut publish_sleep, if config.mode == BenchMode::Pub => {
-                let payload = if config.payload_timestamp {
-                    build_payload(config.payload_size, index, Some(unix_timestamp_nanos()))
-                } else {
-                    static_payload.clone()
-                };
-                match client.publish(topic.clone(), qos, config.retain, payload.clone()).await {
+                let payload = next_payload();
+                // Polling the same event loop drains the queue. Waiting on a
+                // full queue here would block that poll and stop handling.
+                match client.try_publish(topic.clone(), qos, config.retain, payload) {
                     Ok(()) => counters.published(),
                     Err(err) => {
                         counters.error();
@@ -1516,7 +1722,12 @@ async fn run_client(
                         }
                     }
                 }
-                publish_sleep.as_mut().reset(Instant::now() + publish_delay(&config, message_clock.as_ref()));
+                publish_sleep.as_mut().reset(next_publish_at(
+                    &config,
+                    message_clock.as_ref(),
+                    message_rate_scope,
+                    shared_message_pacer.as_deref(),
+                ));
             }
             event = eventloop.poll() => {
                 match event {
@@ -1554,7 +1765,10 @@ async fn run_client(
                                 format!("client {client_id}{binding} eventloop error in run {run_id}: {err}")
                             ).await;
                         }
-                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        tokio::select! {
+                            _ = stop_rx.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+                        }
                     }
                 }
             }
@@ -1574,6 +1788,8 @@ async fn run_client_v5(
     counters: Arc<WorkloadSampler>,
     manager: Arc<BenchManager>,
     message_shape: Option<LoadShape>,
+    message_rate_scope: RateScope,
+    shared_message_pacer: Option<Arc<SharedRatePacer>>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     use rumqttc::v5::mqttbytes::v5::Packet as PacketV5;
@@ -1581,11 +1797,7 @@ async fn run_client_v5(
 
     let client_id = config.client_id_for(index);
     let topic = config.topic_for(index);
-    let static_payload = if config.payload_timestamp {
-        Vec::new()
-    } else {
-        build_payload(config.payload_size, index, None)
-    };
+    let mut next_payload = payload::generator(&config, index, &client_id);
     let options = match mqtt5_options_for_client(client_id.clone(), &config, bind_device.as_deref())
     {
         Ok(options) => options,
@@ -1615,7 +1827,15 @@ async fn run_client_v5(
     }
 
     let message_clock = message_shape.map(LoadClock::new);
-    let publish_sleep = tokio::time::sleep(publish_delay(&config, message_clock.as_ref()));
+    let mut rate_changes = shared_message_pacer
+        .as_ref()
+        .map(|pacer| pacer.control.subscribe());
+    let publish_sleep = tokio::time::sleep_until(next_publish_at(
+        &config,
+        message_clock.as_ref(),
+        message_rate_scope,
+        shared_message_pacer.as_deref(),
+    ));
     tokio::pin!(publish_sleep);
     let mut connected = false;
     let mut reported_errors = 0_u8;
@@ -1625,13 +1845,24 @@ async fn run_client_v5(
             changed = stop_rx.changed() => {
                 if changed.is_ok() && *stop_rx.borrow() { break; }
             }
+            changed = async {
+                match rate_changes.as_mut() {
+                    Some(receiver) => receiver.changed().await,
+                    None => std::future::pending().await,
+                }
+            }, if config.mode == BenchMode::Pub => {
+                if changed.is_ok() {
+                    publish_sleep.as_mut().reset(next_publish_at(
+                        &config,
+                        message_clock.as_ref(),
+                        message_rate_scope,
+                        shared_message_pacer.as_deref(),
+                    ));
+                }
+            }
             _ = &mut publish_sleep, if config.mode == BenchMode::Pub => {
-                let payload = if config.payload_timestamp {
-                    build_payload(config.payload_size, index, Some(unix_timestamp_nanos()))
-                } else {
-                    static_payload.clone()
-                };
-                match client.publish(topic.clone(), qos_v5(config.qos), config.retain, payload).await {
+                let payload = next_payload();
+                match client.try_publish(topic.clone(), qos_v5(config.qos), config.retain, payload) {
                     Ok(()) => counters.published(),
                     Err(err) => {
                         counters.error();
@@ -1641,7 +1872,12 @@ async fn run_client_v5(
                         }
                     }
                 }
-                publish_sleep.as_mut().reset(Instant::now() + publish_delay(&config, message_clock.as_ref()));
+                publish_sleep.as_mut().reset(next_publish_at(
+                    &config,
+                    message_clock.as_ref(),
+                    message_rate_scope,
+                    shared_message_pacer.as_deref(),
+                ));
             }
             event = eventloop.poll() => {
                 match event {
@@ -1665,7 +1901,10 @@ async fn run_client_v5(
                             let binding = bind_device.as_deref().map(|device| format!(" bound to {device}")).unwrap_or_default();
                             manager.push_log("error", format!("client {client_id}{binding} MQTT 5 eventloop error in run {run_id}: {err}")).await;
                         }
-                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        tokio::select! {
+                            _ = stop_rx.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+                        }
                     }
                 }
             }
@@ -1682,6 +1921,7 @@ fn mqtt5_options_for_client(
     _bind_device: Option<&str>,
 ) -> Result<rumqttc::v5::MqttOptions> {
     let broker_addr = broker_address_for_config(config);
+    let rendered_client_id = client_id.clone();
     let mut options = rumqttc::v5::MqttOptions::new(client_id, broker_addr, config.port);
     options.set_keep_alive(Duration::from_secs(config.keepalive_secs.into()));
     options.set_clean_start(config.clean_session);
@@ -1690,6 +1930,9 @@ fn mqtt5_options_for_client(
         options.set_credentials(username, config.password.clone().unwrap_or_default());
     }
     match config.protocol {
+        BrokerProtocol::Http | BrokerProtocol::Https => {
+            return Err(anyhow!("invalid MQTT transport"));
+        }
         BrokerProtocol::Mqtt => {}
         BrokerProtocol::Mqtts => {
             options.set_transport(Transport::tls_with_config(tls_configuration(config)?));
@@ -1707,6 +1950,32 @@ fn mqtt5_options_for_client(
         options.set_max_packet_size(mqtt5.maximum_packet_size);
         options.set_topic_alias_max(mqtt5.topic_alias_maximum);
         options.set_request_problem_info(Some(u8::from(mqtt5.request_problem_information)));
+        options.set_request_response_info(Some(u8::from(mqtt5.request_response_information)));
+        options.set_user_properties(
+            mqtt5
+                .user_properties
+                .iter()
+                .map(|item| (item.key.clone(), item.value.clone()))
+                .collect(),
+        );
+    }
+    if let Some(will) = &config.last_will {
+        use rumqttc::v5::mqttbytes::v5::{LastWill, LastWillProperties};
+        options.set_last_will(LastWill::new(
+            will.topic.replace("{id}", &rendered_client_id),
+            will.payload.as_bytes().to_vec(),
+            qos_v5(will.qos),
+            will.retain,
+            Some(LastWillProperties {
+                delay_interval: will.delay_interval_secs,
+                payload_format_indicator: Some(1),
+                message_expiry_interval: will.message_expiry_interval_secs,
+                content_type: will.content_type.clone(),
+                response_topic: None,
+                correlation_data: None,
+                user_properties: Vec::new(),
+            }),
+        ));
     }
     let mut network_options = rumqttc::NetworkOptions::new();
     network_options.set_connection_timeout(config.connection_timeout_secs.into());
@@ -1746,6 +2015,7 @@ fn config_from_broker_profile(profile: &BrokerProfile) -> BenchConfig {
     config.keepalive_secs = profile.keepalive_secs;
     config.connection_timeout_secs = profile.connection_timeout_secs;
     config.clean_session = profile.clean_session;
+    config.last_will = profile.last_will.clone();
     config.tls = profile.tls.clone();
     config.mqtt5 = profile.mqtt5.clone();
     if let Some(AuthConfig::UserPassword { username, password }) = &profile.auth {
@@ -1765,6 +2035,9 @@ fn mqtt_options_for_client(client_id: String, config: &BenchConfig) -> Result<Mq
     let broker_addr = broker_address_for_config(config);
     let mut mqtt_options = MqttOptions::new(client_id, broker_addr, config.port);
     match config.protocol {
+        BrokerProtocol::Http | BrokerProtocol::Https => {
+            return Err(anyhow!("invalid MQTT transport"));
+        }
         BrokerProtocol::Mqtt => {}
         BrokerProtocol::Mqtts => {
             mqtt_options.set_transport(Transport::tls_with_config(tls_configuration(config)?));
@@ -1871,7 +2144,14 @@ fn broker_address_for_config(config: &BenchConfig) -> String {
     )
 }
 
-fn launch_delay(config: &BenchConfig, clock: Option<&LoadClock>) -> Option<Duration> {
+fn launch_delay(
+    config: &BenchConfig,
+    clock: Option<&LoadClock>,
+    control: &WorkloadRateControl,
+) -> Option<Duration> {
+    if let Some(rate) = control.connect_rate() {
+        return (rate > 0.0).then(|| LoadClock::interval_for_rate(rate));
+    }
     if let Some(clock) = clock {
         let rate = clock.instant_rate(Instant::now());
         return Some(LoadClock::interval_for_rate(rate));
@@ -1892,34 +2172,19 @@ fn publish_delay(config: &BenchConfig, clock: Option<&LoadClock>) -> Duration {
     Duration::from_millis(config.message_interval_ms.max(1))
 }
 
-fn config_from_workload(workload: &Workload) -> BenchConfig {
-    let mut config = BenchConfig::default();
-    config.mode = match workload.kind {
-        WorkloadKind::Conn => BenchMode::Conn,
-        WorkloadKind::Sub => BenchMode::Sub,
-        WorkloadKind::Pub => BenchMode::Pub,
-    };
-    config.clients = workload.clients as usize;
-    config.start_number = workload.start_number;
-    config.client_id_template = workload.client_id_template.clone();
-    config.topic = workload.topics.topic_template.clone();
-    config.qos = workload.qos;
-    config.retain = workload.retain;
-    config.connect_rate = workload.load.connect_shape.instant_rate(0).max(0.0).round() as u32;
-    config.message_interval_ms =
-        interval_ms_for_rate(workload.load.message_shape.instant_rate(0)).max(1);
-    config.duration_secs = workload.load.total_duration_ms / 1000;
-    config.sample_interval_ms = workload.sample_interval_ms;
-    config.network_bind_mode = workload.network_bind_mode.clone();
-    config.bind_interfaces = workload.bind_interfaces.clone();
-    config
-}
-
-fn interval_ms_for_rate(rate: f64) -> u64 {
-    if rate <= 0.0 {
-        1000
+fn next_publish_at(
+    config: &BenchConfig,
+    clock: Option<&LoadClock>,
+    scope: RateScope,
+    shared: Option<&SharedRatePacer>,
+) -> Instant {
+    let use_shared = shared
+        .map(|pacer| scope == RateScope::ClusterTotal || pacer.control.message_rate().is_some())
+        .unwrap_or(false);
+    if use_shared {
+        shared.expect("shared pacer exists").reserve()
     } else {
-        (1000.0 / rate).round().max(1.0) as u64
+        Instant::now() + publish_delay(config, clock)
     }
 }
 
@@ -2030,17 +2295,44 @@ mod tests {
     }
 
     #[test]
+    fn shared_pacer_drops_old_reservations_after_rate_update() {
+        let control = Arc::new(WorkloadRateControl::default());
+        let pacer = SharedRatePacer::new(LoadShape::Flat { rate: 1.0 }, Arc::clone(&control));
+        let first = pacer.reserve();
+        let second = pacer.reserve();
+        assert!(second.duration_since(first) >= Duration::from_millis(999));
+
+        control.update(None, Some(1_000.0));
+        let updated = pacer.reserve();
+        assert!(updated <= Instant::now() + Duration::from_millis(10));
+    }
+
+    #[test]
     fn mqtt5_options_apply_connect_properties() {
         let config = BenchConfig {
             mqtt_version: MqttVersion::V5_0,
             connection_timeout_secs: 12,
             clean_session: false,
+            last_will: Some(crate::model::LastWillConfig {
+                topic: "status/test".to_string(),
+                payload: "offline".to_string(),
+                qos: QosLevel::Qos1,
+                retain: true,
+                delay_interval_secs: Some(5),
+                message_expiry_interval_secs: Some(60),
+                content_type: Some("text/plain".to_string()),
+            }),
             mqtt5: Some(crate::model::Mqtt5Config {
                 session_expiry_interval_secs: Some(3600),
                 receive_maximum: Some(100),
                 maximum_packet_size: Some(1_048_576),
                 topic_alias_maximum: Some(16),
                 request_problem_information: true,
+                request_response_information: false,
+                user_properties: vec![crate::model::UserProperty {
+                    key: "source".to_string(),
+                    value: "velamq-bench".to_string(),
+                }],
             }),
             ..BenchConfig::default()
         };
@@ -2052,6 +2344,15 @@ mod tests {
         assert_eq!(options.max_packet_size(), Some(1_048_576));
         assert_eq!(options.topic_alias_max(), Some(16));
         assert_eq!(options.request_problem_info(), Some(1));
+        assert_eq!(options.request_response_info(), Some(0));
+        assert_eq!(
+            options.user_properties(),
+            vec![("source".to_string(), "velamq-bench".to_string())]
+        );
+        let will = options.last_will().expect("last will should be configured");
+        assert_eq!(will.topic.as_ref(), b"status/test");
+        assert_eq!(will.message.as_ref(), b"offline");
+        assert!(will.retain);
     }
 
     #[test]
@@ -2077,7 +2378,8 @@ mod tests {
         let workload = Workload {
             id: "workload-a".to_string(),
             name: "ramp pub".to_string(),
-            kind: WorkloadKind::Pub,
+            kind: BenchMode::Pub,
+            request: None,
             broker_profile_id: "broker-a".to_string(),
             payload_profile_id: Some("payload-a".to_string()),
             clients: 12,
@@ -2102,6 +2404,7 @@ mod tests {
                     peak_duration_ms: 100,
                     period_ms: 1000,
                 },
+                message_rate_scope: crate::model::RateScope::PerClient,
                 total_duration_ms: 3000,
             },
             network_bind_mode: NetworkBindMode::System,
@@ -2109,7 +2412,7 @@ mod tests {
             sample_interval_ms: 500,
         };
 
-        let config = config_from_workload(&workload);
+        let config = workload.summary_config();
 
         assert_eq!(config.mode, BenchMode::Pub);
         assert_eq!(config.clients, 12);

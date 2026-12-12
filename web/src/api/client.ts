@@ -1,11 +1,8 @@
 import type {
   Annotation,
   BenchTemplate,
-  AgentNode,
   BrokerConnectionTest,
   BrokerProfile,
-  DistributedMetrics,
-  DistributedRun,
   MetricSnapshot,
   PayloadProfile,
   Run,
@@ -42,18 +39,20 @@ export async function apiPatch<T>(path: string, body?: unknown): Promise<T> {
   return request<T>(path, init);
 }
 
+async function responseError(response: Response) {
+  const fallback = `${response.status} ${response.statusText}`;
+  const type = response.headers.get('content-type') ?? '';
+  if (type.startsWith('text/plain')) {
+    const text = (await response.text()).trim();
+    return new Error(text || fallback);
+  }
+  const data = await response.json().catch(() => null);
+  return new Error(data?.error || fallback);
+}
+
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, init);
-  if (!response.ok) {
-    let message = `${response.status} ${response.statusText}`;
-    try {
-      const data = (await response.json()) as { error?: string };
-      message = data.error ?? message;
-    } catch {
-      // Keep status text.
-    }
-    throw new Error(message);
-  }
+  if (!response.ok) throw await responseError(response);
   if (response.status === 204) {
     return undefined as T;
   }
@@ -62,16 +61,7 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export async function requestBlob(path: string, init?: RequestInit, expectedContentType?: string): Promise<Blob> {
   const response = await fetch(path, init);
-  if (!response.ok) {
-    let message = `${response.status} ${response.statusText}`;
-    try {
-      const data = (await response.json()) as { error?: string };
-      message = data.error ?? message;
-    } catch {
-      // Keep status text.
-    }
-    throw new Error(message);
-  }
+  if (!response.ok) throw await responseError(response);
   if (expectedContentType) {
     const contentType = response.headers.get('content-type') ?? '';
     if (!contentType.toLowerCase().includes(expectedContentType.toLowerCase())) {
@@ -109,18 +99,6 @@ export interface BundleImportCounts {
 }
 
 export const api = {
-  agents: () => apiGet<AgentNode[]>('/api/v2/agents'),
-  updateAgent: (id: string, update: Partial<Pick<AgentNode, 'name' | 'labels' | 'enabled' | 'draining'>>) =>
-    apiPatch<AgentNode>(`/api/v2/agents/${id}`, update),
-  deleteAgent: (id: string) => request<void>(`/api/v2/agents/${id}`, { method: 'DELETE' }),
-  distributedRuns: () => apiGet<DistributedRun[]>('/api/v2/distributed-runs'),
-  distributedRun: (id: string) => apiGet<DistributedRun>(`/api/v2/distributed-runs/${id}`),
-  startDistributedRun: (request: { scenario_id: string; node_ids: string[]; required_labels: string[]; strategy: string }) =>
-    apiPost<DistributedRun>('/api/v2/distributed-runs', request),
-  stopDistributedRun: (id: string) => apiPost<DistributedRun>(`/api/v2/distributed-runs/${id}/stop`),
-  distributedMetrics: (id: string) => apiGet<DistributedMetrics>(`/api/v2/distributed-runs/${id}/metrics`),
-  exportDistributedRunCsv: (id: string) =>
-    requestBlob(`/api/v2/distributed-runs/${id}/report.csv`, { cache: 'no-store' }, 'text/csv'),
   runtime: () => apiGet<RuntimeSummary>('/api/v2/runtime/state'),
   templates: (limit = 80) => apiGet<BenchTemplate[]>(`/api/v2/templates?limit=${limit}`),
   runs: (limit = 50) => apiGet<Run[]>(`/api/v2/runs?limit=${limit}`),

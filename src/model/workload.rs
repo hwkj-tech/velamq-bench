@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::{LoadProfile, NetworkBindMode, QosLevel};
@@ -8,11 +10,61 @@ pub enum WorkloadKind {
     Pub,
     Sub,
     Conn,
+    Http,
+    Websocket,
+}
+
+impl WorkloadKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pub => "pub",
+            Self::Sub => "sub",
+            Self::Conn => "conn",
+            Self::Http => "http",
+            Self::Websocket => "websocket",
+        }
+    }
+
+    pub fn is_request(&self) -> bool {
+        matches!(self, Self::Http | Self::Websocket)
+    }
+
+    pub fn protocol_family(&self) -> &'static str {
+        if self.is_request() {
+            self.as_str()
+        } else {
+            "mqtt"
+        }
+    }
 }
 
 impl Default for WorkloadKind {
     fn default() -> Self {
         Self::Pub
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RequestConfig {
+    pub url: String,
+    pub method: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+    pub timeout_ms: u64,
+    pub expected_status: Option<u16>,
+}
+
+impl Default for RequestConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            method: "GET".into(),
+            headers: BTreeMap::new(),
+            body: String::new(),
+            timeout_ms: 5000,
+            expected_status: None,
+        }
     }
 }
 
@@ -54,6 +106,8 @@ pub struct Workload {
     pub id: String,
     pub name: String,
     pub kind: WorkloadKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<RequestConfig>,
     pub broker_profile_id: String,
     pub payload_profile_id: Option<String>,
     pub clients: u64,
@@ -74,6 +128,7 @@ impl Default for Workload {
             id: String::new(),
             name: String::new(),
             kind: WorkloadKind::Pub,
+            request: None,
             broker_profile_id: String::new(),
             payload_profile_id: None,
             clients: 100,

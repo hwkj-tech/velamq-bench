@@ -1,7 +1,42 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::WorkloadKind;
+use super::{BenchConfig, BrokerProtocol, Workload, WorkloadKind};
+
+// Keep only the resolved endpoint here. Broker passwords and TLS keys stay
+// in their profile, and historical reports survive profile edits/deletion.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub protocol: BrokerProtocol,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkloadSnapshot {
+    #[serde(flatten)]
+    pub workload: Workload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_endpoint: Option<BrokerEndpoint>,
+}
+
+impl WorkloadSnapshot {
+    pub(crate) fn summary(self) -> BenchConfig {
+        let mut config = self.workload.summary_config();
+        if !config.mode.is_request() {
+            if let Some(endpoint) = self.broker_endpoint {
+                config.host = endpoint.host;
+                config.port = endpoint.port;
+                config.protocol = endpoint.protocol;
+            } else {
+                // Previous snapshots did not store the endpoint.
+                config.host.clear();
+                config.port = 0;
+            }
+        }
+        config
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
